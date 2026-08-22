@@ -3,7 +3,7 @@ import './globals.css';
 
 const SITE_URL = 'https://tuxi-figure-review.ardent-apple-4828.chatgpt.site';
 const TITLE = '图析 · Figure Review';
-const DESCRIPTION = '上传生命科学论文 Figure 与图注，获得逐面板证据解读、参数建议、R/Python 复现蓝图和双图视觉验收。';
+const DESCRIPTION = '上传生命科学论文 Figure 与图注，整理逐面板说明、数据与方法、绘图参数、R/Python 代码框架和图像对照结果。';
 
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
