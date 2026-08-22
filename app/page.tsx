@@ -1,8 +1,9 @@
 'use client';
+/* eslint-disable @next/next/no-img-element -- previews are user-supplied blob/data URLs */
 
 import { ChangeEvent, DragEvent, FormEvent, type CSSProperties, useCallback, useEffect, useRef, useState } from 'react';
-import { PROVIDERS } from '@/lib/provider-config';
-import type { ComparisonReport, Confidence, EvidenceSource, FigurePanel, FigureReport, ProviderId, PublicCredential } from '@/lib/types';
+import { PROVIDERS, TRUSTED_COMPATIBLE_ENDPOINTS, validateCustomEndpoint } from '@/lib/provider-config';
+import type { ComparisonReport, Confidence, EvidenceSource, FigurePanel, FigureReport, ProviderId, PublicCredential, ReasoningEffort } from '@/lib/types';
 
 const ANALYSIS_PHASES = [
   '正在读取图像与图注',
@@ -20,6 +21,18 @@ const REPORT_TABS = [
   { id: 'validate', label: '核查与风险', index: '05' },
   { id: 'compare', label: '复现验收', index: '06' },
 ] as const;
+
+const MODEL_VAULT_STORAGE_KEY = 'figure-review-model-vault-v1';
+const MODEL_SELECTION_STORAGE_KEY = 'figure-review-selected-model-v1';
+const REASONING_OPTIONS: Array<{ value: ReasoningEffort; label: string }> = [
+  { value: 'default', label: '提供商默认' },
+  { value: 'minimal', label: 'Minimal' },
+  { value: 'low', label: 'Low' },
+  { value: 'medium', label: 'Medium' },
+  { value: 'high', label: 'High' },
+  { value: 'xhigh', label: 'XHigh' },
+  { value: 'max', label: 'Max' },
+];
 
 type ReportTab = (typeof REPORT_TABS)[number]['id'];
 
@@ -73,6 +86,15 @@ function SourceChip({ value }: { value: EvidenceSource }) {
   return <span className={`source-chip ${style}`}>{value}</span>;
 }
 
+function credentialHostname(endpoint: string | null) {
+  if (!endpoint) return '';
+  try {
+    return new URL(endpoint).hostname;
+  } catch {
+    return '无效地址';
+  }
+}
+
 function BulletList({ items, tone = 'plain' }: { items: string[]; tone?: 'plain' | 'positive' | 'caution' }) {
   if (!items.length) return <p className="empty-copy">暂无可靠信息</p>;
   return (
@@ -98,7 +120,7 @@ function Topbar({ onSettings, compact = false }: { onSettings: () => void; compa
       </button>
       <div className="topbar-center">生命科学 Figure 复现工作台</div>
       <div className="topbar-actions">
-        <div className="security-note"><span /> 私人空间 · 加密存储</div>
+        <div className="security-note"><span /> 公开站点 · Key 仅在本机持久化</div>
         <button className="settings-button" type="button" onClick={onSettings}><span>⚙</span> 模型后台</button>
       </div>
     </header>
@@ -114,13 +136,16 @@ function CredentialSettings({
   open: boolean;
   credentials: PublicCredential[];
   onClose: () => void;
-  onChanged: (credentials: PublicCredential[]) => void;
+  onChanged: (credentials: PublicCredential[]) => boolean;
 }) {
   const [provider, setProvider] = useState<ProviderId>('openai');
   const [label, setLabel] = useState(PROVIDERS.openai.label);
   const [model, setModel] = useState(PROVIDERS.openai.defaultModel);
   const [endpoint, setEndpoint] = useState('');
   const [apiKey, setApiKey] = useState('');
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('high');
+  const [contextTokens, setContextTokens] = useState('128000');
+  const [maxOutputTokens, setMaxOutputTokens] = useState('16000');
   const [showKey, setShowKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
@@ -131,25 +156,47 @@ function CredentialSettings({
     setProvider(next);
     setLabel(PROVIDERS[next].label);
     setModel(PROVIDERS[next].defaultModel);
+    setReasoningEffort(next === 'kimi' ? 'max' : 'high');
     setEndpoint('');
     setMessage(null);
   };
 
-  const save = async (event: FormEvent) => {
+  const save = (event: FormEvent) => {
     event.preventDefault();
     setSaving(true);
     setMessage(null);
     try {
-      const response = await fetch('/api/credentials', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider, label, model, endpoint, apiKey }),
-      });
-      const payload = await response.json() as { credential?: PublicCredential; error?: string };
-      if (!response.ok || !payload.credential) throw new Error(payload.error || '保存失败。');
-      onChanged([payload.credential, ...credentials]);
+      const trimmedKey = apiKey.trim();
+      const trimmedLabel = label.trim();
+      const trimmedModel = model.trim();
+      const parsedContextTokens = Number(contextTokens);
+      const parsedMaxOutputTokens = Number(maxOutputTokens);
+      if (trimmedKey.length < 8) throw new Error('API Key 格式过短，请检查后重试。');
+      if (!trimmedLabel || !trimmedModel) throw new Error('请填写配置名称和模型 ID。');
+      if (!Number.isInteger(parsedContextTokens) || parsedContextTokens < 8_192 || parsedContextTokens > 2_000_000) throw new Error('上下文预算需为 8,192–2,000,000 tokens。');
+      if (!Number.isInteger(parsedMaxOutputTokens) || parsedMaxOutputTokens < 2_048 || parsedMaxOutputTokens > 131_072) throw new Error('最大输出需为 2,048–131,072 tokens。');
+      if (parsedMaxOutputTokens >= parsedContextTokens) throw new Error('最大输出 tokens 必须小于上下文预算。');
+      const normalizedEndpoint = provider === 'compatible' ? validateCustomEndpoint(endpoint.trim()) : null;
+      const now = new Date().toISOString();
+      const credential: PublicCredential = {
+        id: crypto.randomUUID(),
+        label: trimmedLabel,
+        provider,
+        model: trimmedModel,
+        endpoint: normalizedEndpoint,
+        apiKey: trimmedKey,
+        reasoningEffort,
+        contextTokens: parsedContextTokens,
+        maxOutputTokens: parsedMaxOutputTokens,
+        keyHint: `•••• ${trimmedKey.slice(-4)}`,
+        createdAt: now,
+        updatedAt: now,
+      };
+      if (!onChanged([credential, ...credentials].slice(0, 20))) {
+        throw new Error('浏览器拒绝保存配置，请检查隐私设置或本机存储空间。');
+      }
       setApiKey('');
-      setMessage({ type: 'success', text: '已加密保存，可立即用于 Figure 解析。' });
+      setMessage({ type: 'success', text: '已保存在当前浏览器，可立即用于 Figure 解析。' });
     } catch (error) {
       setMessage({ type: 'error', text: error instanceof Error ? error.message : '保存失败。' });
     } finally {
@@ -157,23 +204,19 @@ function CredentialSettings({
     }
   };
 
-  const remove = async (credential: PublicCredential) => {
-    if (!window.confirm(`删除“${credential.label}”？删除后无法恢复，已有报告不会受影响。`)) return;
+  const remove = (credential: PublicCredential) => {
+    if (!window.confirm(`删除“${credential.label}”？报告正文会保留，但使用该模型的复现验收需要重新添加配置。`)) return;
     setMessage(null);
-    const response = await fetch(`/api/credentials?id=${encodeURIComponent(credential.id)}`, { method: 'DELETE' });
-    const payload = await response.json().catch(() => ({})) as { error?: string };
-    if (!response.ok) {
-      setMessage({ type: 'error', text: payload.error || '删除失败。' });
-      return;
+    if (!onChanged(credentials.filter((item) => item.id !== credential.id))) {
+      setMessage({ type: 'error', text: '浏览器拒绝更新配置，请检查隐私设置。' });
     }
-    onChanged(credentials.filter((item) => item.id !== credential.id));
   };
 
   return (
     <div className="modal-backdrop" role="presentation">
       <section className="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
         <header className="settings-header">
-          <div><span className="vault-kicker">ENCRYPTED MODEL VAULT</span><h2 id="settings-title">模型后台</h2><p>API Key 加密保存在你的私人空间，只有主动删除时才会移除。</p></div>
+          <div><span className="vault-kicker">DEVICE MODEL VAULT</span><h2 id="settings-title">模型后台</h2><p>API Key 保存在当前浏览器，直到你主动删除。换电脑后需要重新设置。</p></div>
           <button type="button" onClick={onClose} aria-label="关闭模型后台">×</button>
         </header>
 
@@ -183,13 +226,13 @@ function CredentialSettings({
             {credentials.length ? credentials.map((credential) => (
               <article className="credential-card" key={credential.id}>
                 <div className={`provider-monogram provider-${credential.provider}`}>{credential.provider === 'compatible' ? 'API' : PROVIDERS[credential.provider].label.slice(0, 2)}</div>
-                <div><strong>{credential.label}</strong><span>{credential.model}</span><small>{credential.keyHint}{credential.endpoint ? ` · ${new URL(credential.endpoint).hostname}` : ''}</small></div>
+                <div><strong>{credential.label}</strong><span>{credential.model}</span><small>{credential.keyHint}{credential.endpoint ? ` · ${credentialHostname(credential.endpoint)}` : ''}</small><small>{credential.reasoningEffort} effort · {credential.contextTokens.toLocaleString()} ctx · {credential.maxOutputTokens.toLocaleString()} out</small></div>
                 <button type="button" onClick={() => remove(credential)} aria-label={`删除 ${credential.label}`}>删除</button>
               </article>
             )) : (
               <div className="credential-empty"><span>◇</span><strong>还没有模型配置</strong><p>在右侧添加第一个多模态模型。保存后，之后的分析无需再次输入 Key。</p></div>
             )}
-            <div className="vault-note"><span>●</span><p><strong>密钥策略</strong>明文只在调用模型时于服务端解密；页面与接口列表永远只返回最后四位。</p></div>
+            <div className="vault-note"><span>●</span><p><strong>密钥策略</strong>配置存放在此站点的浏览器本机存储中，不同步到 ChatGPT，也不写入站点数据库。分析时才随请求发送。</p></div>
           </div>
 
           <form className="credential-form" onSubmit={save}>
@@ -203,15 +246,21 @@ function CredentialSettings({
               </div>
             </fieldset>
             <div className="form-row two">
-              <label><span>配置名称</span><input value={label} onChange={(event) => setLabel(event.target.value)} maxLength={60} required /></label>
-              <label><span>模型 ID</span><input value={model} onChange={(event) => setModel(event.target.value)} placeholder="供应商提供的模型 ID" required /></label>
+              <label><span>提供商 / 配置名称</span><input value={label} onChange={(event) => setLabel(event.target.value)} placeholder="例如 Kimi" maxLength={60} required /></label>
+              <label><span>模型名称（API model ID）</span><input value={model} onChange={(event) => setModel(event.target.value)} placeholder="例如 kimi-k3" required /><small>请求会原样使用此模型 ID，不锁定为默认模型。</small></label>
             </div>
             {provider === 'compatible' && (
-              <label><span>API 地址</span><input type="url" value={endpoint} onChange={(event) => setEndpoint(event.target.value)} placeholder="https://api.example.com/v1/chat/completions" required /><small>支持 OpenAI-compatible 的 chat/completions 或 responses 端点，仅允许公开 HTTPS 地址。</small></label>
+              <label><span>API 地址</span><input type="url" list="trusted-compatible-endpoints" value={endpoint} onChange={(event) => setEndpoint(event.target.value)} placeholder="https://openrouter.ai/api/v1/chat/completions" required /><datalist id="trusted-compatible-endpoints">{TRUSTED_COMPATIBLE_ENDPOINTS.map((value) => <option value={value} key={value} />)}</datalist><small>支持受信任的 OpenAI-compatible 端点；可选择 OpenRouter、xAI、Groq、Together、Mistral、DashScope、Kimi 等公开服务。</small></label>
             )}
-            <label><span>API Key</span><div className="key-field"><input type={showKey ? 'text' : 'password'} autoComplete="new-password" spellCheck={false} value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder={`${PROVIDERS[provider].keyPrefix}••••••••••••••••`} required /><button type="button" onClick={() => setShowKey((value) => !value)}>{showKey ? '隐藏' : '显示'}</button></div><small>保存后无法再次查看明文。需要更换时，删除旧配置并添加新 Key。</small></label>
+            <div className="form-row three advanced-controls">
+              <label><span>思考强度</span><select value={reasoningEffort} onChange={(event) => setReasoningEffort(event.target.value as ReasoningEffort)}>{REASONING_OPTIONS.map((option) => <option value={option.value} key={option.value}>{option.label}</option>)}</select></label>
+              <label><span>上下文预算</span><input type="number" min="8192" max="2000000" step="1024" value={contextTokens} onChange={(event) => setContextTokens(event.target.value)} /><small>tokens；用于裁剪图注与会审材料，不能突破模型自身窗口。</small></label>
+              <label><span>最大输出</span><input type="number" min="2048" max="131072" step="1024" value={maxOutputTokens} onChange={(event) => setMaxOutputTokens(event.target.value)} /><small>tokens；作为提供商的输出上限发送。</small></label>
+            </div>
+            <p className="control-note">思考强度会转换为各提供商的原生参数；若所选模型不支持该等级，提供商会返回明确错误。Kimi K3 支持 low、high、max。</p>
+            <label><span>API Key</span><div className="key-field"><input type={showKey ? 'text' : 'password'} autoComplete="new-password" spellCheck={false} value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder={`${PROVIDERS[provider].keyPrefix}••••••••••••••••`} required /><button type="button" onClick={() => setShowKey((value) => !value)}>{showKey ? '隐藏' : '显示'}</button></div><small>站点只显示最后四位。共享设备不建议保存；需要更换时请删除旧配置。</small></label>
             {message && <div className={`form-message ${message.type}`}>{message.text}</div>}
-            <button className="save-credential" type="submit" disabled={saving}>{saving ? '正在加密保存…' : '加密保存配置'}<b>→</b></button>
+            <button className="save-credential" type="submit" disabled={saving}>{saving ? '正在保存…' : '保存在此浏览器'}<b>→</b></button>
           </form>
         </div>
       </section>
@@ -230,7 +279,7 @@ function Intake({
   selectedCredential: string;
   onSelectCredential: (id: string) => void;
   onOpenSettings: () => void;
-  onReport: (report: FigureReport, previewUrl: string) => void;
+  onReport: (report: FigureReport, previewUrl: string, credentialId: string) => void;
 }) {
   const [figure, setFigure] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState('');
@@ -243,14 +292,10 @@ function Intake({
   const analyzing = phase >= 0;
 
   useEffect(() => {
-    if (!figure) {
-      setPreviewUrl('');
-      return;
-    }
-    const url = URL.createObjectURL(figure);
-    setPreviewUrl(url);
-    return () => URL.revokeObjectURL(url);
-  }, [figure]);
+    return () => {
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+    };
+  }, [previewUrl]);
 
   useEffect(() => {
     if (!analyzing) return;
@@ -270,6 +315,7 @@ function Intake({
       return;
     }
     setFigure(file);
+    setPreviewUrl(URL.createObjectURL(file));
   };
 
   const handleSelect = (event: ChangeEvent<HTMLInputElement>) => acceptFile(event.target.files?.[0]);
@@ -277,11 +323,19 @@ function Intake({
 
   const analyze = async () => {
     if (!figure || !selectedCredential) return;
+    const validReviewIds = reviewIds.filter((id) => id !== selectedCredential && credentials.some((item) => item.id === id));
     const credentialIds = reviewMode
-      ? [...new Set([selectedCredential, ...reviewIds])].slice(0, 3)
+      ? [...new Set([selectedCredential, ...validReviewIds])].slice(0, 3)
       : [selectedCredential];
-    if (reviewMode && credentialIds.length < 2) {
+    const requestCredentials = credentialIds
+      .map((id) => credentials.find((item) => item.id === id))
+      .filter((item): item is PublicCredential => Boolean(item));
+    if (reviewMode && requestCredentials.length < 2) {
       setError('专家会审至少需要选择两个已保存的模型配置。');
+      return;
+    }
+    if (!requestCredentials.length) {
+      setError('所选模型配置已不存在，请在模型后台重新选择。');
       return;
     }
     setError('');
@@ -292,12 +346,16 @@ function Intake({
       const response = await fetch('/api/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ credentialIds, legend, image: prepared.dataUrl }),
+        body: JSON.stringify({
+          credentials: requestCredentials,
+          legend,
+          image: prepared.dataUrl,
+        }),
       });
       const payload = await response.json() as { report?: FigureReport; error?: string };
       if (!response.ok || !payload.report) throw new Error(payload.error || '模型没有返回分析报告。');
       setPhase(ANALYSIS_PHASES.length - 1);
-      onReport(payload.report, prepared.dataUrl);
+      onReport(payload.report, prepared.dataUrl, requestCredentials[0].id);
     } catch (analysisError) {
       setError(analysisError instanceof Error ? analysisError.message : '解析失败，请稍后重试。');
       setPhase(-1);
@@ -320,7 +378,6 @@ function Intake({
           <input ref={inputRef} type="file" accept="image/png,image/jpeg,image/webp" onChange={handleSelect} hidden />
           {previewUrl ? (
             <>
-              {/* eslint-disable-next-line @next/next/no-img-element */}
               <img src={previewUrl} alt="已上传的 Figure 预览" />
               <div className="file-strip"><span className="file-type">FIG</span><span><strong>{figure?.name}</strong><small>{figure ? `${(figure.size / 1024 / 1024).toFixed(2)} MB` : ''}</small></span><button type="button" onClick={() => inputRef.current?.click()}>更换</button></div>
             </>
@@ -340,9 +397,9 @@ function Intake({
           <div className="model-picker-heading"><span className="step-index">03</span><div><strong>选择解析模型</strong><small>后台保存后可持续复用</small></div><button type="button" onClick={onOpenSettings}>管理</button></div>
           <div className="analysis-mode-toggle"><button type="button" className={!reviewMode ? 'active' : ''} onClick={() => setReviewMode(false)}>单模型解析</button><button type="button" className={reviewMode ? 'active' : ''} onClick={() => setReviewMode(true)}>专家会审 <em>推荐</em></button></div>
           {credentials.length ? (
-            <div className="select-wrap"><select value={selectedCredential} onChange={(event) => onSelectCredential(event.target.value)}>{credentials.map((credential) => <option value={credential.id} key={credential.id}>{credential.label} · {credential.model}</option>)}</select><span>⌄</span></div>
+            <div className="select-wrap"><select value={selectedCredential} onChange={(event) => { const id = event.target.value; setReviewIds((current) => current.filter((item) => item !== id)); onSelectCredential(id); }}>{credentials.map((credential) => <option value={credential.id} key={credential.id}>{credential.label} · {credential.model}</option>)}</select><span>⌄</span></div>
           ) : (
-            <button className="empty-model-button" type="button" onClick={onOpenSettings}><b>＋</b><span><strong>添加第一个模型配置</strong><small>支持 OpenAI、Claude、Gemini 与兼容端点</small></span></button>
+            <button className="empty-model-button" type="button" onClick={onOpenSettings}><b>＋</b><span><strong>添加第一个模型配置</strong><small>支持 OpenAI、Claude、Gemini、Kimi 与兼容端点</small></span></button>
           )}
           {selected && <div className="selected-model-meta"><span className={`provider-dot provider-${selected.provider}`} />{PROVIDERS[selected.provider].label}<b>{selected.keyHint}</b></div>}
           {reviewMode && credentials.length > 1 && <div className="review-model-list"><p>再选择 1–2 位独立审阅者；主模型将复核并综合：</p>{credentials.filter((item) => item.id !== selectedCredential).map((credential) => { const active = reviewIds.includes(credential.id); return <button type="button" className={active ? 'active' : ''} onClick={() => toggleReviewCredential(credential.id)} key={credential.id}><i>{active ? '✓' : '+'}</i><span><strong>{credential.label}</strong><small>{credential.model}</small></span></button>; })}<small>会审会产生每个模型各 1 次分析，并增加 1 次综合请求。</small></div>}
@@ -352,7 +409,7 @@ function Intake({
         {error && <div className="analysis-error">{error}</div>}
         <button className="analyze-button" type="button" disabled={!figure || !selectedCredential || analyzing} onClick={analyze}><span>{analyzing ? ANALYSIS_PHASES[phase] : reviewMode ? '开始专家会审' : '开始专业解析'}</span>{analyzing ? <i className="spinner" /> : <b>→</b>}</button>
         {analyzing && <div className="progress-track"><span style={{ width: `${((phase + 1) / ANALYSIS_PHASES.length) * 100}%` }} /></div>}
-        <div className="privacy-copy"><span>◇</span><p><strong>私人处理</strong>Figure 与 legend 仅用于本次模型请求，不写入数据库；API Key 只在服务端临时解密。</p></div>
+        <div className="privacy-copy"><span>◇</span><p><strong>按次处理</strong>Figure、legend 与所选 Key 只用于本次模型调用，不写入站点数据库；请勿在共享设备保存密钥。</p></div>
       </aside>
     </section>
   );
@@ -371,7 +428,7 @@ function PanelCard({ panel }: { panel: FigurePanel }) {
   );
 }
 
-function ReproductionReview({ referenceImage, credentialId }: { referenceImage: string; credentialId: string }) {
+function ReproductionReview({ referenceImage, credential }: { referenceImage: string; credential?: PublicCredential }) {
   const [candidate, setCandidate] = useState<File | null>(null);
   const [candidatePreview, setCandidatePreview] = useState('');
   const [comparison, setComparison] = useState<ComparisonReport | null>(null);
@@ -380,14 +437,10 @@ function ReproductionReview({ referenceImage, credentialId }: { referenceImage: 
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (!candidate) {
-      setCandidatePreview('');
-      return;
-    }
-    const url = URL.createObjectURL(candidate);
-    setCandidatePreview(url);
-    return () => URL.revokeObjectURL(url);
-  }, [candidate]);
+    return () => {
+      if (candidatePreview) URL.revokeObjectURL(candidatePreview);
+    };
+  }, [candidatePreview]);
 
   const chooseCandidate = (file?: File) => {
     setError('');
@@ -398,10 +451,11 @@ function ReproductionReview({ referenceImage, credentialId }: { referenceImage: 
       return;
     }
     setCandidate(file);
+    setCandidatePreview(URL.createObjectURL(file));
   };
 
   const compare = async () => {
-    if (!candidate || !credentialId || !referenceImage) return;
+    if (!candidate || !credential || !referenceImage) return;
     setLoading(true);
     setError('');
     try {
@@ -411,7 +465,7 @@ function ReproductionReview({ referenceImage, credentialId }: { referenceImage: 
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           task: 'compare',
-          credentialIds: [credentialId],
+          credentials: [credential],
           image: referenceImage,
           candidateImage: prepared.dataUrl,
         }),
@@ -430,11 +484,12 @@ function ReproductionReview({ referenceImage, credentialId }: { referenceImage: 
     <div className="reproduction-review">
       <section className="compare-intro"><div className="section-kicker">VISUAL ACCEPTANCE LOOP</div><h2>上传第一版复现图，开始逐项验收</h2><p>模型会同时查看参考 Figure 与你的草稿，按布局、比例、视觉编码、坐标轴、字体、图例和统计标注给出下一轮修正清单。</p></section>
       <div className="compare-images">
-        <article><header><span>REFERENCE</span><strong>参考 Figure</strong></header>{/* eslint-disable-next-line @next/next/no-img-element */}<img src={referenceImage} alt="参考 Figure" /></article>
-        <article className={!candidatePreview ? 'empty' : ''}><header><span>REPRODUCTION</span><strong>复现草稿</strong></header>{candidatePreview ? <>{/* eslint-disable-next-line @next/next/no-img-element */}<img src={candidatePreview} alt="待验收的复现 Figure" /></> : <button type="button" onClick={() => inputRef.current?.click()}><b>＋</b><span>上传复现图</span><small>PNG · JPG · WEBP</small></button>}<input ref={inputRef} type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={(event) => chooseCandidate(event.target.files?.[0])} />{candidatePreview && <button className="replace-candidate" type="button" onClick={() => inputRef.current?.click()}>更换草稿</button>}</article>
+        <article><header><span>REFERENCE</span><strong>参考 Figure</strong></header><img src={referenceImage} alt="参考 Figure" /></article>
+        <article className={!candidatePreview ? 'empty' : ''}><header><span>REPRODUCTION</span><strong>复现草稿</strong></header>{candidatePreview ? <img src={candidatePreview} alt="待验收的复现 Figure" /> : <button type="button" onClick={() => inputRef.current?.click()}><b>＋</b><span>上传复现图</span><small>PNG · JPG · WEBP</small></button>}<input ref={inputRef} type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={(event) => chooseCandidate(event.target.files?.[0])} />{candidatePreview && <button className="replace-candidate" type="button" onClick={() => inputRef.current?.click()}>更换草稿</button>}</article>
       </div>
       {error && <div className="analysis-error">{error}</div>}
-      <button className="compare-button" type="button" disabled={!candidate || loading} onClick={compare}>{loading ? <><i className="spinner" /> 正在进行双图视觉验收…</> : <>开始逐项比对 <b>→</b></>}</button>
+      {!credential && <div className="analysis-error">生成本报告时使用的模型配置已被删除。请返回首页选择模型并重新解析后，再开始复现验收。</div>}
+      <button className="compare-button" type="button" disabled={!candidate || loading || !credential} onClick={compare}>{loading ? <><i className="spinner" /> 正在进行双图视觉验收…</> : <>开始逐项比对 <b>→</b></>}</button>
 
       {comparison && <div className="comparison-results">
         <section className="score-hero"><div className="score-ring" style={{ '--score': `${comparison.overall_score}%` } as CSSProperties}><strong>{comparison.overall_score}</strong><span>/ 100</span></div><div><span>OVERALL FIDELITY</span><h2>总体复现相似度</h2><p>{comparison.summary}</p></div></section>
@@ -446,7 +501,7 @@ function ReproductionReview({ referenceImage, credentialId }: { referenceImage: 
   );
 }
 
-function ReportWorkspace({ report, previewUrl, credentialId, onNew, onSettings }: { report: FigureReport; previewUrl: string; credentialId: string; onNew: () => void; onSettings: () => void }) {
+function ReportWorkspace({ report, previewUrl, credential, onNew, onSettings }: { report: FigureReport; previewUrl: string; credential?: PublicCredential; onNew: () => void; onSettings: () => void }) {
   const [tab, setTab] = useState<ReportTab>('overview');
   const [codeLanguage, setCodeLanguage] = useState<'python' | 'r'>('python');
   const [copyState, setCopyState] = useState('复制完整分析');
@@ -481,7 +536,7 @@ function ReportWorkspace({ report, previewUrl, credentialId, onNew, onSettings }
         <aside className="report-sidebar">
           <div className="figure-preview-card">
             <span>INPUT FIGURE</span>
-            {previewUrl ? <>{/* eslint-disable-next-line @next/next/no-img-element */}<img src={previewUrl} alt="本次分析的 Figure" /></> : <div className="preview-placeholder">FIGURE</div>}
+            {previewUrl ? <img src={previewUrl} alt="本次分析的 Figure" /> : <div className="preview-placeholder">FIGURE</div>}
           </div>
           <div className="report-facts"><div><span>面板</span><strong>{report.overview.panels_detected}</strong></div><div><span>总体置信度</span><strong>{report.overview.overall_confidence}</strong></div><div><span>模型</span><strong>{report.meta.model}</strong></div></div>
           <div className="input-quality"><span>输入质量</span><p>{report.overview.input_quality}</p></div>
@@ -528,7 +583,7 @@ function ReportWorkspace({ report, previewUrl, credentialId, onNew, onSettings }
             </>
           )}
 
-          {tab === 'compare' && <ReproductionReview referenceImage={previewUrl} credentialId={credentialId} />}
+          {tab === 'compare' && <ReproductionReview referenceImage={previewUrl} credential={credential} />}
         </div>
       </div>
     </main>
@@ -541,25 +596,96 @@ export default function Home() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [report, setReport] = useState<FigureReport | null>(null);
   const [reportPreview, setReportPreview] = useState('');
+  const [reportCredentialId, setReportCredentialId] = useState('');
   const [loadError, setLoadError] = useState('');
 
   const updateCredentials = useCallback((next: PublicCredential[]) => {
-    setCredentials(next);
-    setSelectedCredential((current) => next.some((item) => item.id === current) ? current : next[0]?.id || '');
+    try {
+      const nextSelection = next.some((item) => item.id === selectedCredential) ? selectedCredential : next[0]?.id || '';
+      window.localStorage.setItem(MODEL_VAULT_STORAGE_KEY, JSON.stringify(next));
+      window.localStorage.setItem(MODEL_SELECTION_STORAGE_KEY, nextSelection);
+      setCredentials(next);
+      setSelectedCredential(nextSelection);
+      setLoadError('');
+      return true;
+    } catch {
+      setLoadError('浏览器拒绝保存模型配置。请检查隐私设置或本机存储空间。');
+      return false;
+    }
+  }, [selectedCredential]);
+
+  const selectCredential = useCallback((id: string) => {
+    setSelectedCredential(id);
+    try {
+      window.localStorage.setItem(MODEL_SELECTION_STORAGE_KEY, id);
+    } catch {
+      setLoadError('模型已切换，但浏览器无法记住本次选择。');
+    }
   }, []);
 
   useEffect(() => {
-    fetch('/api/credentials', { cache: 'no-store' })
-      .then(async (response) => {
-        const payload = await response.json() as { credentials?: PublicCredential[]; error?: string };
-        if (!response.ok) throw new Error(payload.error || '无法读取模型配置。');
-        updateCredentials(payload.credentials || []);
-      })
-      .catch((error) => setLoadError(error instanceof Error ? error.message : '无法读取模型配置。'));
-  }, [updateCredentials]);
+    let active = true;
+    const timer = window.setTimeout(() => {
+      if (!active) return;
+      try {
+        const stored = window.localStorage.getItem(MODEL_VAULT_STORAGE_KEY);
+        if (!stored) return;
+        const parsed = JSON.parse(stored) as unknown;
+        if (!Array.isArray(parsed)) throw new Error('invalid');
+        const seenIds = new Set<string>();
+        const restored = parsed.reduce<PublicCredential[]>((valid, item) => {
+          if (!item || typeof item !== 'object') return valid;
+          const entry = item as Partial<PublicCredential>;
+          const provider = entry.provider;
+          if (provider !== 'openai' && provider !== 'anthropic' && provider !== 'gemini' && provider !== 'kimi' && provider !== 'compatible') return valid;
+          if (typeof entry.id !== 'string' || !entry.id || seenIds.has(entry.id) || typeof entry.label !== 'string' || !entry.label.trim() || typeof entry.model !== 'string' || !entry.model.trim() || typeof entry.apiKey !== 'string' || entry.apiKey.length < 8) return valid;
+          let normalizedEndpoint: string | null = null;
+          if (provider === 'compatible') {
+            try {
+              if (typeof entry.endpoint !== 'string') return valid;
+              normalizedEndpoint = validateCustomEndpoint(entry.endpoint);
+            } catch {
+              return valid;
+            }
+          }
+          const restoredEffort = REASONING_OPTIONS.some((option) => option.value === entry.reasoningEffort) ? entry.reasoningEffort as ReasoningEffort : 'default';
+          const restoredContext = Number.isInteger(entry.contextTokens) && Number(entry.contextTokens) >= 8_192 && Number(entry.contextTokens) <= 2_000_000 ? Number(entry.contextTokens) : 128_000;
+          const restoredOutput = Number.isInteger(entry.maxOutputTokens) && Number(entry.maxOutputTokens) >= 2_048 && Number(entry.maxOutputTokens) < restoredContext ? Number(entry.maxOutputTokens) : 16_000;
+          seenIds.add(entry.id);
+          valid.push({
+            id: entry.id,
+            label: entry.label.trim(),
+            provider,
+            model: entry.model.trim(),
+            endpoint: normalizedEndpoint,
+            apiKey: entry.apiKey,
+            reasoningEffort: restoredEffort,
+            contextTokens: restoredContext,
+            maxOutputTokens: restoredOutput,
+            keyHint: typeof entry.keyHint === 'string' ? entry.keyHint : `•••• ${entry.apiKey.slice(-4)}`,
+            createdAt: typeof entry.createdAt === 'string' ? entry.createdAt : new Date().toISOString(),
+            updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : new Date().toISOString(),
+          });
+          return valid;
+        }, []).slice(0, 20);
+        const savedSelection = window.localStorage.getItem(MODEL_SELECTION_STORAGE_KEY) || '';
+        const restoredSelection = restored.some((item) => item.id === savedSelection) ? savedSelection : restored[0]?.id || '';
+        setCredentials(restored);
+        setSelectedCredential(restoredSelection);
+        if (restored.length !== parsed.length) setLoadError('部分旧的或无效模型配置已被忽略，请在模型后台核对。');
+      } catch {
+        setLoadError('当前浏览器中的模型配置无法读取。你可以在模型后台重新设置。');
+      }
+    }, 0);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, []);
 
-  const handleReport = (nextReport: FigureReport, previewUrl: string) => {
+  const handleReport = (nextReport: FigureReport, previewUrl: string, credentialId: string) => {
     setReportPreview(previewUrl);
+    setReportCredentialId(credentialId);
     setReport(nextReport);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -567,14 +693,14 @@ export default function Home() {
   const settings = <CredentialSettings open={settingsOpen} credentials={credentials} onClose={() => setSettingsOpen(false)} onChanged={updateCredentials} />;
 
   if (report) {
-    return <><ReportWorkspace report={report} previewUrl={reportPreview} credentialId={selectedCredential} onNew={() => setReport(null)} onSettings={() => setSettingsOpen(true)} />{settings}</>;
+    return <><ReportWorkspace report={report} previewUrl={reportPreview} credential={credentials.find((item) => item.id === reportCredentialId)} onNew={() => setReport(null)} onSettings={() => setSettingsOpen(true)} />{settings}</>;
   }
 
   return (
     <main className="app-shell">
       <Topbar onSettings={() => setSettingsOpen(true)} />
       {loadError && <div className="global-alert">{loadError}</div>}
-      <Intake credentials={credentials} selectedCredential={selectedCredential} onSelectCredential={setSelectedCredential} onOpenSettings={() => setSettingsOpen(true)} onReport={handleReport} />
+      <Intake credentials={credentials} selectedCredential={selectedCredential} onSelectCredential={selectCredential} onOpenSettings={() => setSettingsOpen(true)} onReport={handleReport} />
       <footer className="footer-line"><span>面板拆解</span><span>证据链</span><span>统计核查</span><span>绘图参数</span><span>复现蓝图</span></footer>
       {settings}
     </main>

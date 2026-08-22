@@ -1,9 +1,5 @@
-import { and, eq } from 'drizzle-orm';
-import { getDb } from '@/db';
-import { providerCredentials } from '@/db/schema';
-import { decryptCredential } from '@/lib/credential-vault';
-import { getRequestUser, unauthorized } from '@/lib/request-user';
-import type { ComparisonReport, Confidence, EvidenceSource, FigureReport, ProviderId } from '@/lib/types';
+import { validateCustomEndpoint } from '@/lib/provider-config';
+import type { ComparisonReport, Confidence, EvidenceSource, FigureReport, ProviderId, ReasoningEffort } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
 
@@ -58,10 +54,117 @@ class ProviderRequestError extends Error {
   }
 }
 
+class RequestBodyTooLargeError extends Error {}
+
+const MAX_REQUEST_BYTES = 24_000_000;
+const RATE_WINDOW_MS = 10 * 60 * 1_000;
+const RATE_LIMIT = 12;
+const MAX_IN_FLIGHT_REQUESTS = 6;
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+let inFlightRequests = 0;
+
+function consumeRateLimit(request: Request) {
+  const now = Date.now();
+  const clientId = request.headers.get('cf-connecting-ip') || 'anonymous';
+  const existing = rateBuckets.get(clientId);
+  if (!existing || existing.resetAt <= now) {
+    rateBuckets.set(clientId, { count: 1, resetAt: now + RATE_WINDOW_MS });
+    return null;
+  }
+  if (existing.count >= RATE_LIMIT) return Math.max(1, Math.ceil((existing.resetAt - now) / 1_000));
+  existing.count += 1;
+  return null;
+}
+
+async function readJsonBody(request: Request): Promise<unknown> {
+  if (!request.body) throw new Error('请求正文为空。');
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_REQUEST_BYTES) {
+      await reader.cancel();
+      throw new RequestBodyTooLargeError('请求过大。');
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+}
+
+type RequestCredential = {
+  id: string;
+  label: string;
+  provider: ProviderId;
+  model: string;
+  endpoint: string | null;
+  apiKey: string;
+  reasoningEffort: ReasoningEffort;
+  contextTokens: number;
+  maxOutputTokens: number;
+};
+
+function reasoningEffort(value: unknown): ReasoningEffort {
+  return value === 'minimal' || value === 'low' || value === 'medium' || value === 'high' || value === 'xhigh' || value === 'max' ? value : 'default';
+}
+
+function contextCharacterBudget(credential: RequestCredential) {
+  const availableTokens = Math.max(2_000, credential.contextTokens - credential.maxOutputTokens - 8_192);
+  return Math.max(4_000, Math.min(200_000, availableTokens * 2));
+}
+
+function requestCredential(value: unknown, index: number): RequestCredential {
+  const entry = objectValue(value);
+  const provider = entry.provider;
+  if (provider !== 'openai' && provider !== 'anthropic' && provider !== 'gemini' && provider !== 'kimi' && provider !== 'compatible') {
+    throw new Error('模型提供商无效。');
+  }
+  const model = textValue(entry.model, '').slice(0, 160);
+  const apiKey = textValue(entry.apiKey, '');
+  if (!model) throw new Error('模型 ID 不能为空。');
+  if (apiKey.length < 8 || apiKey.length > 4_096) throw new Error('API Key 格式无效。');
+  const contextTokens = entry.contextTokens === undefined ? 128_000 : Number(entry.contextTokens);
+  const maxOutputTokens = entry.maxOutputTokens === undefined ? 16_000 : Number(entry.maxOutputTokens);
+  if (!Number.isInteger(contextTokens) || contextTokens < 8_192 || contextTokens > 2_000_000) throw new Error('上下文预算无效。');
+  if (!Number.isInteger(maxOutputTokens) || maxOutputTokens < 2_048 || maxOutputTokens > 131_072 || maxOutputTokens >= contextTokens) throw new Error('最大输出 tokens 无效。');
+  const endpointInput = textValue(entry.endpoint, '');
+  if (endpointInput.length > 2_048) throw new Error('兼容 API 地址过长。');
+  const endpoint = provider === 'compatible' ? validateCustomEndpoint(endpointInput) : null;
+  return {
+    id: textValue(entry.id, `model-${index}`).slice(0, 120),
+    label: textValue(entry.label, `模型 ${index + 1}`).slice(0, 80),
+    provider,
+    model,
+    endpoint,
+    apiKey,
+    reasoningEffort: reasoningEffort(entry.reasoningEffort),
+    contextTokens,
+    maxOutputTokens,
+  };
+}
+
 function splitImageDataUrl(value: string) {
   const match = value.match(/^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/);
   if (!match) throw new Error('图片格式无效，请使用 PNG、JPG 或 WebP。');
-  if (match[2].length > 18_000_000) throw new Error('图片处理后仍然过大，请上传更小的截图。');
+  if (match[2].length > 10_500_000) throw new Error('图片处理后仍然过大，请上传更小的截图。');
+  if (match[2].length % 4 !== 0 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(match[2])) {
+    throw new Error('图片编码无效，请重新导出截图。');
+  }
+  const header = Uint8Array.from(atob(match[2].slice(0, 32)), (character) => character.charCodeAt(0));
+  const isPng = header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47;
+  const isJpeg = header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff;
+  const isWebp = header[0] === 0x52 && header[1] === 0x49 && header[2] === 0x46 && header[3] === 0x46 && header[8] === 0x57 && header[9] === 0x45 && header[10] === 0x42 && header[11] === 0x50;
+  if ((match[1] === 'image/png' && !isPng) || (match[1] === 'image/jpeg' && !isJpeg) || (match[1] === 'image/webp' && !isWebp)) {
+    throw new Error('图片内容与声明格式不一致，请重新导出截图。');
+  }
   return { mimeType: match[1], base64: match[2] };
 }
 
@@ -238,26 +341,24 @@ function normalizeComparison(raw: unknown): ComparisonReport {
   };
 }
 
-function providerErrorMessage(status: number, payload: unknown, apiKey: string): string {
+function providerErrorMessage(status: number): string {
+  if (status === 400 || status === 404 || status === 422) return '提供商拒绝了请求，请检查模型 ID、图片格式和兼容端点。';
   if (status === 401) return 'API Key 无效、已撤销或没有访问该模型的权限。';
   if (status === 402) return '提供商账户余额或计费状态异常。';
   if (status === 403) return '该 API Key 没有访问所选模型的权限。';
   if (status === 413) return '提供商拒绝了图片大小，请上传更小的 Figure。';
   if (status === 429) return '已达到提供商的速率或额度限制，请稍后重试。';
-
-  const object = objectValue(payload);
-  const error = objectValue(object.error);
-  const message = textValue(error.message || object.message, `提供商返回 HTTP ${status}`);
-  return message.replaceAll(apiKey, '[已隐藏]').slice(0, 420);
+  if (status >= 500) return '模型提供商暂时不可用，请稍后重试。';
+  return `模型提供商返回 HTTP ${status}，请求未完成。`;
 }
 
-async function requestJson(url: string, init: RequestInit, apiKey: string): Promise<unknown> {
+async function requestJson(url: string, init: RequestInit): Promise<unknown> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 150_000);
+  const timeout = setTimeout(() => controller.abort(), 120_000);
   try {
-    const response = await fetch(url, { ...init, signal: controller.signal });
+    const response = await fetch(url, { ...init, redirect: 'manual', signal: controller.signal });
     const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new ProviderRequestError(providerErrorMessage(response.status, payload, apiKey), response.status);
+    if (!response.ok) throw new ProviderRequestError(providerErrorMessage(response.status), response.status);
     return payload;
   } finally {
     clearTimeout(timeout);
@@ -281,6 +382,8 @@ async function callProvider(
   model: string,
   endpoint: string | null,
   apiKey: string,
+  effort: ReasoningEffort,
+  maxOutputTokens: number,
   images: string[],
   systemPrompt: string,
   prompt: string,
@@ -298,11 +401,11 @@ async function callProvider(
           store: false,
           instructions: systemPrompt,
           input: [{ role: 'user', content: [{ type: 'input_text', text: prompt }, ...images.map((image) => ({ type: 'input_image', image_url: image, detail: 'high' }))] }],
-          max_output_tokens: 14_000,
+          max_output_tokens: maxOutputTokens,
+          ...(effort === 'default' ? {} : { reasoning: { effort } }),
           text: { format: { type: 'json_object' } },
         }),
       },
-      apiKey,
     );
     return openAIText(payload);
   }
@@ -315,12 +418,12 @@ async function callProvider(
         headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'Content-Type': 'application/json' },
         body: JSON.stringify({
           model,
-          max_tokens: 14_000,
+          max_tokens: maxOutputTokens,
+          ...(effort === 'default' ? {} : { output_config: { effort: effort === 'minimal' ? 'low' : effort } }),
           system: systemPrompt,
           messages: [{ role: 'user', content: [...parsedImages.map((image) => ({ type: 'image', source: { type: 'base64', media_type: image.mimeType, data: image.base64 } })), { type: 'text', text: prompt }] }],
         }),
       },
-      apiKey,
     );
     const root = objectValue(payload);
     return Array.isArray(root.content)
@@ -336,13 +439,17 @@ async function callProvider(
         headers: { 'x-goog-api-key': apiKey, 'Api-Revision': '2026-05-20', 'Content-Type': 'application/json' },
         body: JSON.stringify({
           model,
+          store: false,
           input: [
             ...parsedImages.map((image) => ({ type: 'image', data: image.base64, mime_type: image.mimeType })),
             { type: 'text', text: `${systemPrompt}\n\n${prompt}` },
           ],
+          generation_config: {
+            max_output_tokens: maxOutputTokens,
+            ...(effort === 'default' ? {} : { thinking_level: effort === 'minimal' ? 'minimal' : effort === 'low' ? 'low' : effort === 'medium' ? 'medium' : 'high' }),
+          },
         }),
       },
-      apiKey,
     );
     const root = objectValue(payload);
     return Array.isArray(root.steps)
@@ -355,6 +462,30 @@ async function callProvider(
           .map((part) => String(part.text || ''))
           .join('')
       : '';
+  }
+
+  if (provider === 'kimi') {
+    const kimiEffort = effort === 'default' ? null : effort === 'minimal' || effort === 'low' ? 'low' : effort === 'medium' || effort === 'high' ? 'high' : 'max';
+    const payload = await requestJson(
+      'https://api.moonshot.ai/v1/chat/completions',
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model,
+          max_completion_tokens: maxOutputTokens,
+          ...(kimiEffort ? { reasoning_effort: kimiEffort } : {}),
+          response_format: { type: 'json_object' },
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: [{ type: 'text', text: prompt }, ...images.map((image) => ({ type: 'image_url', image_url: { url: image } }))] },
+          ],
+        }),
+      },
+    );
+    const root = objectValue(payload);
+    const choice = Array.isArray(root.choices) ? objectValue(root.choices[0]) : {};
+    return textValue(objectValue(choice.message).content, '');
   }
 
   if (!endpoint) throw new Error('自定义提供商缺少 API 地址。');
@@ -370,10 +501,10 @@ async function callProvider(
           store: false,
           instructions: systemPrompt,
           input: [{ role: 'user', content: [{ type: 'input_text', text: prompt }, ...images.map((image) => ({ type: 'input_image', image_url: image, detail: 'high' }))] }],
-          max_output_tokens: 14_000,
+          max_output_tokens: maxOutputTokens,
+          ...(effort === 'default' ? {} : { reasoning: { effort } }),
         }),
       },
-      apiKey,
     );
     return openAIText(payload);
   }
@@ -385,14 +516,15 @@ async function callProvider(
       headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         model,
-        max_tokens: 14_000,
+        max_tokens: maxOutputTokens,
+        ...(effort === 'default' ? {} : { reasoning_effort: effort }),
+        response_format: { type: 'json_object' },
         messages: [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: [{ type: 'text', text: prompt }, ...images.map((image) => ({ type: 'image_url', image_url: { url: image } }))] },
         ],
       }),
     },
-    apiKey,
   );
   const root = objectValue(payload);
   const choice = Array.isArray(root.choices) ? objectValue(root.choices[0]) : {};
@@ -404,47 +536,66 @@ async function callProvider(
 }
 
 export async function POST(request: Request) {
-  const user = getRequestUser(request);
-  if (!user) return unauthorized();
+  const contentType = request.headers.get('content-type') || '';
+  if (!contentType.toLowerCase().startsWith('application/json')) {
+    return Response.json({ error: '请求必须使用 JSON 格式。' }, { status: 415 });
+  }
+  const contentLength = Number(request.headers.get('content-length') || 0);
+  if (Number.isFinite(contentLength) && contentLength > MAX_REQUEST_BYTES) {
+    return Response.json({ error: '请求过大，请压缩 Figure 后重试。' }, { status: 413 });
+  }
+  const fetchSite = request.headers.get('sec-fetch-site');
+  if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'same-site' && fetchSite !== 'none') {
+    return Response.json({ error: '不接受跨站模型调用。' }, { status: 403 });
+  }
+  const retryAfter = consumeRateLimit(request);
+  if (retryAfter !== null) {
+    return Response.json({ error: '请求过于频繁，请稍后重试。' }, { status: 429, headers: { 'Retry-After': String(retryAfter), 'Cache-Control': 'no-store' } });
+  }
 
   let body: Record<string, unknown>;
   try {
-    body = (await request.json()) as Record<string, unknown>;
-  } catch {
+    const parsed = await readJsonBody(request);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('invalid');
+    body = parsed as Record<string, unknown>;
+  } catch (error) {
+    if (error instanceof RequestBodyTooLargeError) {
+      return Response.json({ error: '请求过大，请压缩 Figure 后重试。' }, { status: 413 });
+    }
     return Response.json({ error: '请求格式无效。' }, { status: 400 });
   }
 
-  const requestedIds = Array.isArray(body.credentialIds)
-    ? body.credentialIds.map(String)
-    : [String(body.credentialId || '')];
-  const credentialIds = [...new Set(requestedIds.filter(Boolean))].slice(0, 3);
+  let credentials: RequestCredential[];
+  try {
+    const requested = Array.isArray(body.credentials) ? body.credentials.slice(0, 3) : [];
+    credentials = requested.map(requestCredential);
+  } catch (error) {
+    return Response.json({ error: error instanceof Error ? error.message : '模型配置无效。' }, { status: 400 });
+  }
+  if (body.task !== undefined && body.task !== 'analyze' && body.task !== 'compare') {
+    return Response.json({ error: '任务类型无效。' }, { status: 400 });
+  }
   const task = body.task === 'compare' ? 'compare' : 'analyze';
-  const legend = String(body.legend || '');
-  const image = String(body.image || '');
-  const candidateImage = String(body.candidateImage || '');
-  if (!credentialIds.length || !image) return Response.json({ error: '请选择模型配置并上传 Figure。' }, { status: 400 });
+  const legend = typeof body.legend === 'string' ? body.legend.slice(0, 200_000) : '';
+  const image = typeof body.image === 'string' ? body.image : '';
+  const candidateImage = typeof body.candidateImage === 'string' ? body.candidateImage : '';
+  if (!credentials.length || !image) return Response.json({ error: '请选择模型配置并上传 Figure。' }, { status: 400 });
   if (task === 'compare' && !candidateImage) return Response.json({ error: '请上传需要验收的复现图。' }, { status: 400 });
-
-  const rows = await Promise.all(credentialIds.map(async (credentialId) => {
-    const match = await getDb()
-      .select()
-      .from(providerCredentials)
-      .where(and(eq(providerCredentials.id, credentialId), eq(providerCredentials.userId, user.userId)))
-      .limit(1);
-    return match[0];
-  }));
-  if (rows.some((row) => !row)) return Response.json({ error: '某个模型配置不存在或已被删除。' }, { status: 404 });
-  const credentials = rows.filter((row): row is NonNullable<typeof row> => Boolean(row));
+  if (inFlightRequests >= MAX_IN_FLIGHT_REQUESTS) {
+    return Response.json({ error: '当前分析任务较多，请稍后重试。' }, { status: 503, headers: { 'Retry-After': '15', 'Cache-Control': 'no-store' } });
+  }
+  inFlightRequests += 1;
 
   try {
     if (task === 'compare') {
       const credential = credentials[0];
-      const apiKey = await decryptCredential(user.userId, credential.encryptedKey, credential.iv);
       const text = await callProvider(
-        credential.provider as ProviderId,
+        credential.provider,
         credential.model,
         credential.endpoint,
-        apiKey,
+        credential.apiKey,
+        credential.reasoningEffort,
+        credential.maxOutputTokens,
         [image, candidateImage],
         COMPARISON_PROMPT,
         '第一张图是参考 Figure，第二张图是复现草稿。请执行逐项视觉验收。',
@@ -456,14 +607,15 @@ export async function POST(request: Request) {
       );
     }
 
-    const analysisPrompt = `请分析随附 Figure。\n\nFigure legend（可能为空）：\n<legend>\n${legend.slice(0, 24_000)}\n</legend>`;
     const analyses = await Promise.all(credentials.map(async (credential) => {
-      const apiKey = await decryptCredential(user.userId, credential.encryptedKey, credential.iv);
+      const analysisPrompt = `请分析随附 Figure。\n\nFigure legend（可能为空）：\n<legend>\n${legend.slice(0, contextCharacterBudget(credential))}\n</legend>`;
       const text = await callProvider(
-        credential.provider as ProviderId,
+        credential.provider,
         credential.model,
         credential.endpoint,
-        apiKey,
+        credential.apiKey,
+        credential.reasoningEffort,
+        credential.maxOutputTokens,
         [image],
         SYSTEM_PROMPT,
         analysisPrompt,
@@ -471,8 +623,7 @@ export async function POST(request: Request) {
       if (!text.trim()) throw new Error(`${credential.label} 没有返回可读取的分析内容。`);
       return {
         credential,
-        apiKey,
-        report: normalizeReport(extractJson(text), credential.provider as ProviderId, credential.model),
+        report: normalizeReport(extractJson(text), credential.provider, credential.model),
       };
     }));
 
@@ -489,17 +640,20 @@ export async function POST(request: Request) {
         uncertainties: candidate.uncertainties,
       }));
       const lead = analyses[0];
-      const synthesisLegend = `${legend}\n\n<independent_model_reports>\n${JSON.stringify(compactReports)}\n</independent_model_reports>\n\n这是专家会审阶段。重新检查原图，综合独立报告：保留多模型一致且有证据的内容；把冲突与无法裁决的地方放入 uncertainties；不要以多数票替代图像或 legend 证据。`;
+      const synthesisBudget = contextCharacterBudget(lead.credential);
+      const synthesisLegend = `${legend.slice(0, Math.floor(synthesisBudget * 0.3))}\n\n<independent_model_reports>\n${JSON.stringify(compactReports).slice(0, Math.floor(synthesisBudget * 0.7))}\n</independent_model_reports>\n\n这是专家会审阶段。重新检查原图，综合独立报告：保留多模型一致且有证据的内容；把冲突与无法裁决的地方放入 uncertainties；不要以多数票替代图像或 legend 证据。`;
       const synthesisText = await callProvider(
-        lead.credential.provider as ProviderId,
+        lead.credential.provider,
         lead.credential.model,
         lead.credential.endpoint,
-        lead.apiKey,
+        lead.credential.apiKey,
+        lead.credential.reasoningEffort,
+        lead.credential.maxOutputTokens,
         [image],
         SYSTEM_PROMPT,
-        `请分析随附 Figure，并完成专家会审综合。\n\n<review_context>\n${synthesisLegend.slice(0, 80_000)}\n</review_context>`,
+        `请分析随附 Figure，并完成专家会审综合。\n\n<review_context>\n${synthesisLegend}\n</review_context>`,
       );
-      report = normalizeReport(extractJson(synthesisText), lead.credential.provider as ProviderId, lead.credential.model);
+      report = normalizeReport(extractJson(synthesisText), lead.credential.provider, lead.credential.model);
       report.review = {
         mode: 'multi-model',
         models: analyses.map(({ report: candidate }) => ({
@@ -516,5 +670,7 @@ export async function POST(request: Request) {
     const message = error instanceof Error ? error.message : '分析失败，请稍后重试。';
     const status = error instanceof ProviderRequestError ? Math.min(Math.max(error.status, 400), 599) : 502;
     return Response.json({ error: message }, { status, headers: { 'Cache-Control': 'no-store' } });
+  } finally {
+    inFlightRequests = Math.max(0, inFlightRequests - 1);
   }
 }

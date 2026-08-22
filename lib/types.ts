@@ -1,4 +1,5 @@
-export type ProviderId = 'openai' | 'anthropic' | 'gemini' | 'compatible';
+export type ProviderId = 'openai' | 'anthropic' | 'gemini' | 'kimi' | 'compatible';
+export type ReasoningEffort = 'default' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type Confidence = '高' | '中' | '低';
 export type EvidenceSource = '截图可见' | 'Legend 明示' | '模型推断' | '待确认';
 
@@ -8,6 +9,10 @@ export type PublicCredential = {
   provider: ProviderId;
   model: string;
   endpoint: string | null;
+  apiKey: string;
+  reasoningEffort: ReasoningEffort;
+  contextTokens: number;
+  maxOutputTokens: number;
   keyHint: string;
   createdAt: string;
   updatedAt: string;
