@@ -132,10 +132,10 @@ function reportToMarkdown(report: FigureReport) {
 function Topbar({ onSettings, compact = false }: { onSettings: () => void; compact?: boolean }) {
   return (
     <header className={`topbar ${compact ? 'compact' : ''}`}>
-      <button className="brand brand-button" type="button" onClick={() => window.location.reload()} aria-label="图析首页">
-        <strong>图析</strong><small>生物图表分析与复现</small>
+      <button className="brand brand-button" type="button" onClick={() => window.location.reload()} aria-label="科研 Figure 复现工作台首页">
+        <strong>科研 Figure</strong><small>复现工作台</small>
       </button>
-      <div className="topbar-center">科研图表复现工作台</div>
+      <div className="topbar-center">生物图表分析与复现</div>
       <div className="topbar-actions">
         <div className="security-note">密钥仅保存在当前浏览器</div>
         <button className="settings-button" type="button" onClick={onSettings}>模型设置</button>
