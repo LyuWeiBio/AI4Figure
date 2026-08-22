@@ -197,6 +197,7 @@ textarea::placeholder, input::placeholder { color: #aaa49a; }
 .credential-library { border-right: 1px solid var(--line); background: rgba(235,230,220,.48); }
 .section-label { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; color: var(--muted); font-size: 9px; letter-spacing: .08em; }
 .section-label b { min-width: 22px; padding: 3px 6px; background: var(--ink); color: white; font-size: 7px; text-align: center; }
+.section-label > button { padding: 3px 6px; border: 1px solid var(--line); background: transparent; color: var(--wine); font-size: 7px; cursor: pointer; }
 .credential-card { display: grid; grid-template-columns: 35px minmax(0,1fr) auto; align-items: center; gap: 10px; margin-bottom: 8px; padding: 11px; border: 1px solid var(--line); background: rgba(255,255,255,.7); }
 .provider-monogram { width: 35px; height: 35px; display: grid; place-items: center; background: var(--wine); color: white; font-family: Georgia,"Songti SC",serif; font-size: 9px; }
 .credential-card > div:nth-child(2) { min-width: 0; display: flex; flex-direction: column; }
@@ -204,7 +205,9 @@ textarea::placeholder, input::placeholder { color: #aaa49a; }
 .credential-card span { margin-top: 2px; color: var(--muted); font-size: 8px; }
 .credential-card small { margin-top: 3px; color: #918c83; font-family: ui-monospace,SFMono-Regular,Menlo,monospace; font-size: 7px; }
 .credential-card .verified-mark { color: #3f6d5d; }
-.credential-card > button { padding: 4px 7px; border: 0; background: transparent; color: var(--wine); font-size: 8px; cursor: pointer; }
+.credential-card .endpoint-missing { color: var(--wine); font-weight: 700; }
+.credential-card-actions { display: flex; flex-direction: column; align-items: stretch; gap: 3px; }
+.credential-card-actions button { padding: 3px 6px; border: 0; background: transparent; color: var(--wine); font-size: 8px; cursor: pointer; }
 .credential-empty { min-height: 180px; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 24px; border: 1px dashed #b9b3a9; text-align: center; }
 .credential-empty > span { margin-bottom: 10px; color: var(--wine); font-size: 20px; }
 .credential-empty strong { font-family: Georgia,"Songti SC",serif; font-size: 15px; font-weight: 500; }
@@ -218,11 +221,6 @@ textarea::placeholder, input::placeholder { color: #aaa49a; }
 .provider-options { display: grid; grid-template-columns: repeat(2,1fr); gap: 6px; }
 .provider-options button { min-height: 34px; padding: 6px 8px; border: 1px solid var(--line); background: rgba(255,255,255,.55); color: var(--muted); font-size: 8px; cursor: pointer; }
 .provider-options button.active { border-color: var(--wine); background: rgba(142,48,70,.07); color: var(--wine); font-weight: 600; }
-.fixed-endpoint { margin: -2px 0 16px; padding: 11px 12px; border: 1px solid rgba(114,81,163,.26); background: rgba(114,81,163,.06); }
-.fixed-endpoint > span { display: block; margin-bottom: 6px; color: #7251a3; font-size: 7px; font-weight: 700; letter-spacing: .12em; }
-.fixed-endpoint code { display: block; overflow-wrap: anywhere; color: var(--ink); font-family: ui-monospace,SFMono-Regular,Menlo,monospace; font-size: 10px; }
-.fixed-endpoint small { display: block; margin-top: 6px; color: var(--muted); font-size: 7px; line-height: 1.55; }
-.fixed-endpoint small b { color: #5f4785; font-family: ui-monospace,SFMono-Regular,Menlo,monospace; font-weight: 500; overflow-wrap: anywhere; }
 .form-row.two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .form-row.three { display: grid; grid-template-columns: .85fr 1fr 1fr; gap: 10px; }
 .credential-form label { display: block; margin-bottom: 16px; }

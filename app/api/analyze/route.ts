@@ -1,4 +1,4 @@
-import { KIMI_CODING_CHAT_ENDPOINT, validateCustomEndpoint } from '@/lib/provider-config';
+import { resolveProviderEndpoint } from '@/lib/provider-config';
 import type { ComparisonReport, Confidence, EvidenceSource, FigureReport, ProviderId, ReasoningEffort } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
@@ -137,7 +137,7 @@ function requestCredential(value: unknown, index: number): RequestCredential {
   if (!Number.isInteger(maxOutputTokens) || maxOutputTokens < 2_048 || maxOutputTokens > 131_072 || maxOutputTokens >= contextTokens) throw new Error('最大输出 tokens 无效。');
   const endpointInput = textValue(entry.endpoint, '');
   if (endpointInput.length > 2_048) throw new Error('兼容 API 地址过长。');
-  const endpoint = provider === 'compatible' ? validateCustomEndpoint(endpointInput) : null;
+  const endpoint = resolveProviderEndpoint(provider, endpointInput);
   return {
     id: textValue(entry.id, `model-${index}`).slice(0, 120),
     label: textValue(entry.label, `模型 ${index + 1}`).slice(0, 80),
@@ -389,10 +389,11 @@ async function callProvider(
   prompt: string,
 ): Promise<string> {
   const parsedImages = images.map(splitImageDataUrl);
+  if (!endpoint) throw new Error('模型配置缺少 API Base URL。');
 
   if (provider === 'openai') {
     const payload = await requestJson(
-      'https://api.openai.com/v1/responses',
+      endpoint,
       {
         method: 'POST',
         headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
@@ -412,7 +413,7 @@ async function callProvider(
 
   if (provider === 'anthropic') {
     const payload = await requestJson(
-      'https://api.anthropic.com/v1/messages',
+      endpoint,
       {
         method: 'POST',
         headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'Content-Type': 'application/json' },
@@ -433,7 +434,7 @@ async function callProvider(
 
   if (provider === 'gemini') {
     const payload = await requestJson(
-      'https://generativelanguage.googleapis.com/v1beta/interactions',
+      endpoint,
       {
         method: 'POST',
         headers: { 'x-goog-api-key': apiKey, 'Api-Revision': '2026-05-20', 'Content-Type': 'application/json' },
@@ -467,7 +468,7 @@ async function callProvider(
   if (provider === 'kimi') {
     const kimiEffort = effort === 'default' ? null : effort === 'minimal' || effort === 'low' ? 'low' : effort === 'medium' || effort === 'high' ? 'high' : 'max';
     const payload = await requestJson(
-      KIMI_CODING_CHAT_ENDPOINT,
+      endpoint,
       {
         method: 'POST',
         headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
@@ -489,7 +490,6 @@ async function callProvider(
     return textValue(objectValue(choice.message).content, '');
   }
 
-  if (!endpoint) throw new Error('自定义提供商缺少 API 地址。');
   const useResponses = /\/responses\/?$/.test(new URL(endpoint).pathname);
   if (useResponses) {
     const payload = await requestJson(

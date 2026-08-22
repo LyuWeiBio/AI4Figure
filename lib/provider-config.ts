@@ -1,51 +1,42 @@
 import type { ProviderId } from './types';
 
-export const KIMI_CODING_BASE_URL = 'https://api.kimi.com/coding/v1';
-export const KIMI_CODING_CHAT_ENDPOINT = `${KIMI_CODING_BASE_URL}/chat/completions`;
-
-export const TRUSTED_COMPATIBLE_ENDPOINTS = [
-  'https://openrouter.ai/api/v1/chat/completions',
-  'https://api.x.ai/v1/chat/completions',
-  'https://api.groq.com/openai/v1/chat/completions',
-  'https://api.together.xyz/v1/chat/completions',
-  'https://api.fireworks.ai/inference/v1/chat/completions',
-  'https://api.mistral.ai/v1/chat/completions',
-  'https://api.deepseek.com/v1/chat/completions',
-  'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions',
-  'https://api.siliconflow.cn/v1/chat/completions',
-  'https://router.huggingface.co/v1/chat/completions',
-  'https://api.moonshot.ai/v1/chat/completions',
-  'https://api.moonshot.cn/v1/chat/completions',
-  KIMI_CODING_CHAT_ENDPOINT,
-] as const;
-
-const TRUSTED_COMPATIBLE_HOSTS = new Set(TRUSTED_COMPATIBLE_ENDPOINTS.map((value) => new URL(value).hostname));
-
-export const PROVIDERS: Record<ProviderId, { label: string; defaultModel: string; keyPrefix: string }> = {
-  openai: { label: 'OpenAI', defaultModel: 'gpt-5.4', keyPrefix: 'sk-' },
-  anthropic: { label: 'Anthropic Claude', defaultModel: 'claude-sonnet-5', keyPrefix: 'sk-ant-' },
-  gemini: { label: 'Google Gemini', defaultModel: 'gemini-3.7-flash', keyPrefix: 'AIza' },
-  kimi: { label: 'Kimi Coding Plan', defaultModel: 'k3', keyPrefix: 'sk-kimi-' },
-  compatible: { label: '受信任兼容平台', defaultModel: '', keyPrefix: '' },
+export const PROVIDERS: Record<ProviderId, { label: string; defaultModel: string; keyPrefix: string; endpointHint: string }> = {
+  openai: { label: 'OpenAI Responses 协议', defaultModel: 'gpt-5.4', keyPrefix: 'sk-', endpointHint: '自动补全 /responses' },
+  anthropic: { label: 'Anthropic Messages 协议', defaultModel: 'claude-sonnet-5', keyPrefix: 'sk-ant-', endpointHint: '自动补全 /messages' },
+  gemini: { label: 'Gemini Interactions 协议', defaultModel: 'gemini-3.7-flash', keyPrefix: 'AIza', endpointHint: '自动补全 /interactions' },
+  kimi: { label: 'Kimi / Coding Plan', defaultModel: 'k3', keyPrefix: 'sk-kimi-', endpointHint: '自动补全 /chat/completions' },
+  compatible: { label: 'OpenAI 兼容协议', defaultModel: '', keyPrefix: '', endpointHint: '默认补全 /chat/completions' },
 };
 
-export function validateCustomEndpoint(value: string): string {
+const ENDPOINT_SUFFIX: Record<Exclude<ProviderId, 'compatible'>, string> = {
+  openai: 'responses',
+  anthropic: 'messages',
+  gemini: 'interactions',
+  kimi: 'chat/completions',
+};
+
+const KNOWN_ENDPOINT_SUFFIXES = Object.values(ENDPOINT_SUFFIX);
+
+function validatePublicHttpsUrl(value: string): URL {
   let url: URL;
   try {
     url = new URL(value);
   } catch {
-    throw new Error('自定义 API 地址无效。');
+    throw new Error('请输入有效的 API Base URL。');
   }
-  if (url.protocol !== 'https:') throw new Error('自定义 API 地址必须使用 HTTPS。');
-  if (url.username || url.password) throw new Error('API 地址中不能包含用户名或密码。');
-  if (url.port && url.port !== '443') throw new Error('兼容 API 地址只允许 HTTPS 443 端口。');
+  if (url.protocol !== 'https:') throw new Error('API Base URL 必须使用 HTTPS。');
+  if (url.username || url.password) throw new Error('API Base URL 中不能包含用户名或密码。');
+  if (url.port && url.port !== '443') throw new Error('API Base URL 只允许 HTTPS 443 端口。');
+  if (url.search || url.hash) throw new Error('API Base URL 不能包含查询参数或片段。');
 
   const host = url.hostname.toLowerCase();
   const forbidden =
+    !host.includes('.') ||
     host === 'localhost' ||
     host === '0.0.0.0' ||
     host === '::1' ||
     host.includes(':') ||
+    /^\d+$/.test(host) ||
     /^\d+(?:\.\d+){3}$/.test(host) ||
     host.endsWith('.local') ||
     host.endsWith('.localhost') ||
@@ -56,14 +47,30 @@ export function validateCustomEndpoint(value: string): string {
     /^192\.168\./.test(host) ||
     /^169\.254\./.test(host) ||
     /^172\.(1[6-9]|2\d|3[01])\./.test(host);
-  if (forbidden) throw new Error('自定义 API 地址必须使用公开 HTTPS 域名，不能使用 IP、本机或私有网络地址。');
-  if (!TRUSTED_COMPATIBLE_HOSTS.has(host)) {
-    throw new Error('该兼容 API 域名尚未加入受信任列表。当前支持 OpenRouter、xAI、Groq、Together、Fireworks、Mistral、DeepSeek、DashScope、SiliconFlow、Hugging Face、Kimi 开放平台与 Kimi Coding Plan。');
+  if (forbidden) throw new Error('API Base URL 必须使用公开 HTTPS 域名，不能使用 IP、本机或私有网络地址。');
+  return url;
+}
+
+function hasSuffix(pathname: string, suffix: string) {
+  return pathname.replace(/\/$/, '').endsWith(`/${suffix}`);
+}
+
+export function resolveProviderEndpoint(provider: ProviderId, value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) throw new Error('请填写 API Base URL。');
+  const url = validatePublicHttpsUrl(trimmed);
+  const pathname = url.pathname.replace(/\/$/, '');
+
+  if (provider === 'compatible') {
+    if (hasSuffix(pathname, 'responses') || hasSuffix(pathname, 'chat/completions')) return url.toString().replace(/\/$/, '');
+    return `${url.toString().replace(/\/$/, '')}/chat/completions`;
   }
 
-  if (!/\/(responses|chat\/completions)\/?$/.test(url.pathname)) {
-    const base = url.toString().replace(/\/$/, '');
-    return base.endsWith('/v1') ? `${base}/chat/completions` : `${base}/v1/chat/completions`;
+  const expectedSuffix = ENDPOINT_SUFFIX[provider];
+  const suppliedFullEndpoint = KNOWN_ENDPOINT_SUFFIXES.find((suffix) => hasSuffix(pathname, suffix));
+  if (suppliedFullEndpoint && suppliedFullEndpoint !== expectedSuffix) {
+    throw new Error(`当前协议需要 /${expectedSuffix} 端点，但你填写的是 /${suppliedFullEndpoint}。`);
   }
-  return url.toString();
+  if (suppliedFullEndpoint === expectedSuffix) return url.toString().replace(/\/$/, '');
+  return `${url.toString().replace(/\/$/, '')}/${expectedSuffix}`;
 }

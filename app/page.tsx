@@ -2,7 +2,7 @@
 /* eslint-disable @next/next/no-img-element -- previews are user-supplied blob/data URLs */
 
 import { ChangeEvent, DragEvent, FormEvent, type CSSProperties, useCallback, useEffect, useRef, useState } from 'react';
-import { KIMI_CODING_BASE_URL, KIMI_CODING_CHAT_ENDPOINT, PROVIDERS, TRUSTED_COMPATIBLE_ENDPOINTS, validateCustomEndpoint } from '@/lib/provider-config';
+import { PROVIDERS, resolveProviderEndpoint } from '@/lib/provider-config';
 import type { ComparisonReport, Confidence, EvidenceSource, FigurePanel, FigureReport, ProviderId, PublicCredential, ReasoningEffort } from '@/lib/types';
 
 const ANALYSIS_PHASES = [
@@ -161,6 +161,7 @@ function CredentialSettings({
   const [showKey, setShowKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [validatedSignature, setValidatedSignature] = useState('');
   const [lastVerification, setLastVerification] = useState<ConnectionResult | null>(null);
   const [message, setMessage] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
@@ -195,7 +196,7 @@ function CredentialSettings({
       if (!Number.isInteger(parsedContextTokens) || parsedContextTokens < 8_192 || parsedContextTokens > 2_000_000) throw new Error('上下文预算需为 8,192–2,000,000 tokens。');
       if (!Number.isInteger(parsedMaxOutputTokens) || parsedMaxOutputTokens < 2_048 || parsedMaxOutputTokens > 131_072) throw new Error('最大输出需为 2,048–131,072 tokens。');
       if (parsedMaxOutputTokens >= parsedContextTokens) throw new Error('最大输出 tokens 必须小于上下文预算。');
-      const normalizedEndpoint = provider === 'compatible' ? validateCustomEndpoint(endpoint.trim()) : null;
+      const normalizedEndpoint = resolveProviderEndpoint(provider, endpoint);
       return {
         provider,
         model: trimmedModel,
@@ -253,20 +254,25 @@ function CredentialSettings({
         ? lastVerification
         : await requestConnectionTest(draft);
       const now = new Date().toISOString();
+      const existing = editingId ? credentials.find((item) => item.id === editingId) : undefined;
       const credential: PublicCredential = {
-        id: crypto.randomUUID(),
+        id: existing?.id || crypto.randomUUID(),
         label: trimmedLabel,
         ...draft,
         keyHint: `•••• ${draft.apiKey.slice(-4)}`,
         verifiedAt: verification.checkedAt,
         verifiedLatencyMs: verification.latencyMs,
-        createdAt: now,
+        createdAt: existing?.createdAt || now,
         updatedAt: now,
       };
-      if (!onChanged([credential, ...credentials].slice(0, 20))) {
+      const nextCredentials = existing
+        ? credentials.map((item) => item.id === existing.id ? credential : item)
+        : [credential, ...credentials].slice(0, 20);
+      if (!onChanged(nextCredentials)) {
         throw new Error('浏览器拒绝保存配置，请检查隐私设置或本机存储空间。');
       }
       setApiKey('');
+      setEditingId(null);
       setValidatedSignature('');
       setLastVerification(null);
       setMessage({ type: 'success', text: `连接已验证（${verification.latencyMs.toLocaleString()} ms）并保存在当前浏览器，可立即用于 Figure 解析。` });
@@ -277,12 +283,44 @@ function CredentialSettings({
     }
   };
 
+  const edit = (credential: PublicCredential) => {
+    setEditingId(credential.id);
+    setProvider(credential.provider);
+    setLabel(credential.label);
+    setModel(credential.model);
+    setEndpoint(credential.endpoint || '');
+    setApiKey(credential.apiKey);
+    setReasoningEffort(credential.reasoningEffort);
+    setContextTokens(String(credential.contextTokens));
+    setMaxOutputTokens(String(credential.maxOutputTokens));
+    setShowKey(false);
+    setValidatedSignature('');
+    setLastVerification(null);
+    setMessage(credential.endpoint ? null : { type: 'error', text: '请补充你自己的 API Base URL，然后验证并更新。' });
+  };
+
+  const cancelEdit = () => {
+    setEditingId(null);
+    setProvider('openai');
+    setLabel(PROVIDERS.openai.label);
+    setModel(PROVIDERS.openai.defaultModel);
+    setEndpoint('');
+    setApiKey('');
+    setReasoningEffort('high');
+    setContextTokens('128000');
+    setMaxOutputTokens('16000');
+    setValidatedSignature('');
+    setLastVerification(null);
+    setMessage(null);
+  };
+
   const remove = (credential: PublicCredential) => {
     if (!window.confirm(`删除“${credential.label}”？报告正文会保留，但使用该模型的复现验收需要重新添加配置。`)) return;
     setMessage(null);
     if (!onChanged(credentials.filter((item) => item.id !== credential.id))) {
       setMessage({ type: 'error', text: '浏览器拒绝更新配置，请检查隐私设置。' });
     }
+    if (editingId === credential.id) cancelEdit();
   };
 
   return (
@@ -299,8 +337,8 @@ function CredentialSettings({
             {credentials.length ? credentials.map((credential) => (
               <article className="credential-card" key={credential.id}>
                 <div className={`provider-monogram provider-${credential.provider}`}>{credential.provider === 'compatible' ? 'API' : PROVIDERS[credential.provider].label.slice(0, 2)}</div>
-                <div><strong>{credential.label}</strong><span>{credential.model}</span><small>{credential.keyHint}{credential.endpoint ? ` · ${credentialHostname(credential.endpoint)}` : ''}</small><small>{credential.reasoningEffort} effort · {credential.contextTokens.toLocaleString()} ctx · {credential.maxOutputTokens.toLocaleString()} out</small>{credential.verifiedAt && <small className="verified-mark">✓ 保存时已验证{credential.verifiedLatencyMs ? ` · ${credential.verifiedLatencyMs.toLocaleString()} ms` : ''}</small>}</div>
-                <button type="button" onClick={() => remove(credential)} aria-label={`删除 ${credential.label}`}>删除</button>
+                <div><strong>{credential.label}</strong><span>{credential.model}</span><small>{credential.keyHint}{credential.endpoint ? ` · ${credentialHostname(credential.endpoint)}` : ''}</small><small>{credential.reasoningEffort} effort · {credential.contextTokens.toLocaleString()} ctx · {credential.maxOutputTokens.toLocaleString()} out</small>{credential.endpoint ? credential.verifiedAt && <small className="verified-mark">✓ 保存时已验证{credential.verifiedLatencyMs ? ` · ${credential.verifiedLatencyMs.toLocaleString()} ms` : ''}</small> : <small className="endpoint-missing">需补充 Base URL</small>}</div>
+                <div className="credential-card-actions"><button type="button" onClick={() => edit(credential)} aria-label={`编辑 ${credential.label}`}>编辑</button><button type="button" onClick={() => remove(credential)} aria-label={`删除 ${credential.label}`}>删除</button></div>
               </article>
             )) : (
               <div className="credential-empty"><span>◇</span><strong>还没有模型配置</strong><p>在右侧添加第一个多模态模型。保存后，之后的分析无需再次输入 Key。</p></div>
@@ -309,7 +347,7 @@ function CredentialSettings({
           </div>
 
           <form className="credential-form" onSubmit={save}>
-            <div className="section-label"><span>添加模型配置</span><b>NEW</b></div>
+            <div className="section-label"><span>{editingId ? '编辑模型配置' : '添加模型配置'}</span>{editingId ? <button type="button" onClick={cancelEdit}>取消编辑</button> : <b>NEW</b>}</div>
             <fieldset>
               <legend>API 提供商</legend>
               <div className="provider-options">
@@ -322,12 +360,7 @@ function CredentialSettings({
               <label><span>提供商 / 配置名称</span><input value={label} onChange={(event) => setLabel(event.target.value)} placeholder="例如 Kimi" maxLength={60} required /></label>
               <label><span>模型名称（API model ID）</span><input value={model} list={provider === 'kimi' ? 'kimi-coding-models' : undefined} onChange={(event) => { setModel(event.target.value); invalidateVerification(); }} placeholder={provider === 'kimi' ? '例如 k3' : '例如 gpt-5.4'} required /><datalist id="kimi-coding-models"><option value="k3" /><option value="k3-256k" /><option value="kimi-for-coding" /><option value="kimi-for-coding-highspeed" /></datalist><small>请求会原样使用此模型 ID，不锁定为默认模型。</small></label>
             </div>
-            {provider === 'kimi' && (
-              <div className="fixed-endpoint"><span>KIMI CODING PLAN · 固定基地址</span><code>{KIMI_CODING_BASE_URL}</code><small>站点实际请求 <b>{KIMI_CODING_CHAT_ENDPOINT}</b>。请使用 Kimi Code Console 生成的 Coding Plan Key；它与 Kimi 开放平台 Key 不通用。</small></div>
-            )}
-            {provider === 'compatible' && (
-              <label><span>API 地址</span><input type="url" list="trusted-compatible-endpoints" value={endpoint} onChange={(event) => { setEndpoint(event.target.value); invalidateVerification(); }} placeholder="https://openrouter.ai/api/v1/chat/completions" required /><datalist id="trusted-compatible-endpoints">{TRUSTED_COMPATIBLE_ENDPOINTS.map((value) => <option value={value} key={value} />)}</datalist><small>支持受信任的 OpenAI-compatible 端点；Kimi 开放平台可在此配置，Coding Plan 请使用上方专用选项。</small></label>
-            )}
+            <label><span>API Base URL</span><input type="url" value={endpoint} onChange={(event) => { setEndpoint(event.target.value); invalidateVerification(); }} placeholder="请输入提供商给你的 HTTPS Base URL" required /><small>地址完全由你填写，站点不预设服务商域名。{PROVIDERS[provider].endpointHint}；也可直接填完整 Endpoint。验证和分析时 Key 会发送到该地址，请仔细核对域名。</small></label>
             <div className="form-row three advanced-controls">
               <label><span>思考强度</span><select value={reasoningEffort} onChange={(event) => { setReasoningEffort(event.target.value as ReasoningEffort); invalidateVerification(); }}>{REASONING_OPTIONS.map((option) => <option value={option.value} key={option.value}>{option.label}</option>)}</select></label>
               <label><span>上下文预算</span><input type="number" min="8192" max="2000000" step="1024" value={contextTokens} onChange={(event) => { setContextTokens(event.target.value); invalidateVerification(); }} /><small>tokens；用于裁剪图注与会审材料，不能突破模型自身窗口。</small></label>
@@ -336,7 +369,7 @@ function CredentialSettings({
             <p className="control-note">{provider === 'kimi' ? 'K3 的 minimal/low 会映射为 low，medium/high 映射为 high，xhigh/max 映射为 max。k3 最高 1,048,576 tokens 取决于会员档位；k3-256k 固定为 262,144。' : '思考强度会转换为各提供商的原生参数；若所选模型不支持该等级，连通性验证会返回明确错误。'}</p>
             <label><span>API Key</span><div className="key-field"><input type={showKey ? 'text' : 'password'} autoComplete="new-password" spellCheck={false} value={apiKey} onChange={(event) => { setApiKey(event.target.value); invalidateVerification(); }} placeholder={`${PROVIDERS[provider].keyPrefix}••••••••••••••••`} required /><button type="button" onClick={() => setShowKey((value) => !value)}>{showKey ? '隐藏' : '显示'}</button></div><small>验证会发起一次最小模型请求，可能计入提供商额度。Key 仅在本浏览器持久化，服务端不保存。</small></label>
             {message && <div className={`form-message ${message.type}`}>{message.text}</div>}
-            <div className="credential-actions"><button className="test-connection" type="button" onClick={testConnection} disabled={testing || saving}>{testing ? <><i className="button-spinner" /> 正在验证…</> : '验证连接'}</button><button className="save-credential" type="submit" disabled={saving || testing}>{saving ? <><i className="button-spinner" /> 正在验证并保存…</> : <>验证并保存在此浏览器<b>→</b></>}</button></div>
+            <div className="credential-actions"><button className="test-connection" type="button" onClick={testConnection} disabled={testing || saving}>{testing ? <><i className="button-spinner" /> 正在验证…</> : '验证连接'}</button><button className="save-credential" type="submit" disabled={saving || testing}>{saving ? <><i className="button-spinner" /> 正在验证并保存…</> : <>{editingId ? '验证并更新' : '验证并保存在此浏览器'}<b>→</b></>}</button></div>
           </form>
         </div>
       </section>
@@ -677,7 +710,8 @@ export default function Home() {
 
   const updateCredentials = useCallback((next: PublicCredential[]) => {
     try {
-      const nextSelection = next.some((item) => item.id === selectedCredential) ? selectedCredential : next[0]?.id || '';
+      const usable = next.filter((item) => Boolean(item.endpoint));
+      const nextSelection = usable.some((item) => item.id === selectedCredential) ? selectedCredential : usable[0]?.id || '';
       window.localStorage.setItem(MODEL_VAULT_STORAGE_KEY, JSON.stringify(next));
       window.localStorage.setItem(MODEL_SELECTION_STORAGE_KEY, nextSelection);
       setCredentials(next);
@@ -710,6 +744,7 @@ export default function Home() {
         if (!Array.isArray(parsed)) throw new Error('invalid');
         const seenIds = new Set<string>();
         let migratedKimiModel = false;
+        let needsEndpointRepair = false;
         const restored = parsed.reduce<PublicCredential[]>((valid, item) => {
           if (!item || typeof item !== 'object') return valid;
           const entry = item as Partial<PublicCredential>;
@@ -717,13 +752,14 @@ export default function Home() {
           if (provider !== 'openai' && provider !== 'anthropic' && provider !== 'gemini' && provider !== 'kimi' && provider !== 'compatible') return valid;
           if (typeof entry.id !== 'string' || !entry.id || seenIds.has(entry.id) || typeof entry.label !== 'string' || !entry.label.trim() || typeof entry.model !== 'string' || !entry.model.trim() || typeof entry.apiKey !== 'string' || entry.apiKey.length < 8) return valid;
           let normalizedEndpoint: string | null = null;
-          if (provider === 'compatible') {
+          if (typeof entry.endpoint === 'string' && entry.endpoint.trim()) {
             try {
-              if (typeof entry.endpoint !== 'string') return valid;
-              normalizedEndpoint = validateCustomEndpoint(entry.endpoint);
+              normalizedEndpoint = resolveProviderEndpoint(provider, entry.endpoint);
             } catch {
-              return valid;
+              needsEndpointRepair = true;
             }
+          } else {
+            needsEndpointRepair = true;
           }
           const restoredEffort = REASONING_OPTIONS.some((option) => option.value === entry.reasoningEffort) ? entry.reasoningEffort as ReasoningEffort : 'default';
           const restoredContext = Number.isInteger(entry.contextTokens) && Number(entry.contextTokens) >= 8_192 && Number(entry.contextTokens) <= 2_000_000 ? Number(entry.contextTokens) : 128_000;
@@ -742,20 +778,22 @@ export default function Home() {
             contextTokens: restoredContext,
             maxOutputTokens: restoredOutput,
             keyHint: typeof entry.keyHint === 'string' ? entry.keyHint : `•••• ${entry.apiKey.slice(-4)}`,
-            verifiedAt: !legacyKimiModel && typeof entry.verifiedAt === 'string' && !Number.isNaN(Date.parse(entry.verifiedAt)) ? entry.verifiedAt : undefined,
-            verifiedLatencyMs: !legacyKimiModel && Number.isInteger(entry.verifiedLatencyMs) && Number(entry.verifiedLatencyMs) > 0 && Number(entry.verifiedLatencyMs) < 300_000 ? Number(entry.verifiedLatencyMs) : undefined,
+            verifiedAt: normalizedEndpoint && !legacyKimiModel && typeof entry.verifiedAt === 'string' && !Number.isNaN(Date.parse(entry.verifiedAt)) ? entry.verifiedAt : undefined,
+            verifiedLatencyMs: normalizedEndpoint && !legacyKimiModel && Number.isInteger(entry.verifiedLatencyMs) && Number(entry.verifiedLatencyMs) > 0 && Number(entry.verifiedLatencyMs) < 300_000 ? Number(entry.verifiedLatencyMs) : undefined,
             createdAt: typeof entry.createdAt === 'string' ? entry.createdAt : new Date().toISOString(),
             updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : new Date().toISOString(),
           });
           return valid;
         }, []).slice(0, 20);
         const savedSelection = window.localStorage.getItem(MODEL_SELECTION_STORAGE_KEY) || '';
-        const restoredSelection = restored.some((item) => item.id === savedSelection) ? savedSelection : restored[0]?.id || '';
+        const usableRestored = restored.filter((item) => Boolean(item.endpoint));
+        const restoredSelection = usableRestored.some((item) => item.id === savedSelection) ? savedSelection : usableRestored[0]?.id || '';
         const normalizedStorage = JSON.stringify(restored);
         if (normalizedStorage !== stored) window.localStorage.setItem(MODEL_VAULT_STORAGE_KEY, normalizedStorage);
         setCredentials(restored);
         setSelectedCredential(restoredSelection);
-        if (migratedKimiModel) setLoadError('已将旧 Kimi 模型 ID“kimi-k3”自动更正为“k3”；建议在模型后台重新验证连接。');
+        if (needsEndpointRepair) setLoadError('旧配置中没有你自行填写的 Base URL。Key 仍保留在本浏览器；请在模型后台点击“编辑”补充地址并验证。');
+        else if (migratedKimiModel) setLoadError('已将旧 Kimi 模型 ID“kimi-k3”自动更正为“k3”；建议在模型后台重新验证连接。');
         else if (restored.length !== parsed.length) setLoadError('部分旧的或无效模型配置已被忽略，请在模型后台核对。');
       } catch {
         setLoadError('当前浏览器中的模型配置无法读取。你可以在模型后台重新设置。');
@@ -774,6 +812,7 @@ export default function Home() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  const usableCredentials = credentials.filter((item) => Boolean(item.endpoint));
   const settings = <CredentialSettings open={settingsOpen} credentials={credentials} onClose={() => setSettingsOpen(false)} onChanged={updateCredentials} />;
 
   if (report) {
@@ -784,7 +823,7 @@ export default function Home() {
     <main className="app-shell">
       <Topbar onSettings={() => setSettingsOpen(true)} />
       {loadError && <div className="global-alert">{loadError}</div>}
-      <Intake credentials={credentials} selectedCredential={selectedCredential} onSelectCredential={selectCredential} onOpenSettings={() => setSettingsOpen(true)} onReport={handleReport} />
+      <Intake credentials={usableCredentials} selectedCredential={selectedCredential} onSelectCredential={selectCredential} onOpenSettings={() => setSettingsOpen(true)} onReport={handleReport} />
       <footer className="footer-line"><span>面板拆解</span><span>证据链</span><span>统计核查</span><span>绘图参数</span><span>复现蓝图</span></footer>
       {settings}
     </main>

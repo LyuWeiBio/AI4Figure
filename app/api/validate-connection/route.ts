@@ -1,4 +1,4 @@
-import { KIMI_CODING_CHAT_ENDPOINT, validateCustomEndpoint } from '@/lib/provider-config';
+import { resolveProviderEndpoint } from '@/lib/provider-config';
 import type { ProviderId, ReasoningEffort } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
@@ -64,7 +64,7 @@ function parseCredential(value: unknown): ConnectionCredential {
   return {
     provider,
     model,
-    endpoint: provider === 'compatible' ? validateCustomEndpoint(endpointInput) : null,
+    endpoint: resolveProviderEndpoint(provider, endpointInput),
     apiKey,
     reasoningEffort: normalizeEffort(entry.reasoningEffort),
     contextTokens,
@@ -147,12 +147,12 @@ function geminiEffort(effort: ReasoningEffort) {
 }
 
 async function sendProviderRequest(credential: ConnectionCredential): Promise<string> {
-  let endpoint: string;
+  if (!credential.endpoint) throw new Error('模型配置缺少 API Base URL。');
+  const endpoint = credential.endpoint;
   let init: RequestInit;
   const { provider, model, apiKey, reasoningEffort } = credential;
 
   if (provider === 'openai') {
-    endpoint = 'https://api.openai.com/v1/responses';
     init = {
       method: 'POST',
       headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
@@ -165,7 +165,6 @@ async function sendProviderRequest(credential: ConnectionCredential): Promise<st
       }),
     };
   } else if (provider === 'anthropic') {
-    endpoint = 'https://api.anthropic.com/v1/messages';
     const effort = anthropicEffort(reasoningEffort);
     init = {
       method: 'POST',
@@ -178,7 +177,6 @@ async function sendProviderRequest(credential: ConnectionCredential): Promise<st
       }),
     };
   } else if (provider === 'gemini') {
-    endpoint = 'https://generativelanguage.googleapis.com/v1beta/interactions';
     const effort = geminiEffort(reasoningEffort);
     init = {
       method: 'POST',
@@ -191,7 +189,6 @@ async function sendProviderRequest(credential: ConnectionCredential): Promise<st
       }),
     };
   } else if (provider === 'kimi') {
-    endpoint = KIMI_CODING_CHAT_ENDPOINT;
     const effort = kimiEffort(reasoningEffort);
     init = {
       method: 'POST',
@@ -205,8 +202,6 @@ async function sendProviderRequest(credential: ConnectionCredential): Promise<st
       }),
     };
   } else {
-    if (!credential.endpoint) throw new Error('兼容提供商缺少 API 地址。');
-    endpoint = credential.endpoint;
     const useResponses = /\/responses\/?$/.test(new URL(endpoint).pathname);
     init = useResponses
       ? {
