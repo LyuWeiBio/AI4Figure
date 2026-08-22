@@ -1,4 +1,4 @@
-import { validateCustomEndpoint } from '@/lib/provider-config';
+import { KIMI_CODING_CHAT_ENDPOINT, validateCustomEndpoint } from '@/lib/provider-config';
 import type { ComparisonReport, Confidence, EvidenceSource, FigureReport, ProviderId, ReasoningEffort } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
@@ -467,7 +467,7 @@ async function callProvider(
   if (provider === 'kimi') {
     const kimiEffort = effort === 'default' ? null : effort === 'minimal' || effort === 'low' ? 'low' : effort === 'medium' || effort === 'high' ? 'high' : 'max';
     const payload = await requestJson(
-      'https://api.moonshot.ai/v1/chat/completions',
+      KIMI_CODING_CHAT_ENDPOINT,
       {
         method: 'POST',
         headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
@@ -475,6 +475,7 @@ async function callProvider(
           model,
           max_completion_tokens: maxOutputTokens,
           ...(kimiEffort ? { reasoning_effort: kimiEffort } : {}),
+          prompt_cache_key: 'figure-lens-analysis',
           response_format: { type: 'json_object' },
           messages: [
             { role: 'system', content: systemPrompt },

@@ -1,5 +1,8 @@
 import type { ProviderId } from './types';
 
+export const KIMI_CODING_BASE_URL = 'https://api.kimi.com/coding/v1';
+export const KIMI_CODING_CHAT_ENDPOINT = `${KIMI_CODING_BASE_URL}/chat/completions`;
+
 export const TRUSTED_COMPATIBLE_ENDPOINTS = [
   'https://openrouter.ai/api/v1/chat/completions',
   'https://api.x.ai/v1/chat/completions',
@@ -13,6 +16,7 @@ export const TRUSTED_COMPATIBLE_ENDPOINTS = [
   'https://router.huggingface.co/v1/chat/completions',
   'https://api.moonshot.ai/v1/chat/completions',
   'https://api.moonshot.cn/v1/chat/completions',
+  KIMI_CODING_CHAT_ENDPOINT,
 ] as const;
 
 const TRUSTED_COMPATIBLE_HOSTS = new Set(TRUSTED_COMPATIBLE_ENDPOINTS.map((value) => new URL(value).hostname));
@@ -21,7 +25,7 @@ export const PROVIDERS: Record<ProviderId, { label: string; defaultModel: string
   openai: { label: 'OpenAI', defaultModel: 'gpt-5.4', keyPrefix: 'sk-' },
   anthropic: { label: 'Anthropic Claude', defaultModel: 'claude-sonnet-5', keyPrefix: 'sk-ant-' },
   gemini: { label: 'Google Gemini', defaultModel: 'gemini-3.7-flash', keyPrefix: 'AIza' },
-  kimi: { label: 'Kimi', defaultModel: 'kimi-k3', keyPrefix: 'sk-' },
+  kimi: { label: 'Kimi Coding Plan', defaultModel: 'k3', keyPrefix: 'sk-kimi-' },
   compatible: { label: '受信任兼容平台', defaultModel: '', keyPrefix: '' },
 };
 
@@ -54,7 +58,7 @@ export function validateCustomEndpoint(value: string): string {
     /^172\.(1[6-9]|2\d|3[01])\./.test(host);
   if (forbidden) throw new Error('自定义 API 地址必须使用公开 HTTPS 域名，不能使用 IP、本机或私有网络地址。');
   if (!TRUSTED_COMPATIBLE_HOSTS.has(host)) {
-    throw new Error('该兼容 API 域名尚未加入受信任列表。当前支持 OpenRouter、xAI、Groq、Together、Fireworks、Mistral、DeepSeek、DashScope、SiliconFlow、Hugging Face 与 Kimi。');
+    throw new Error('该兼容 API 域名尚未加入受信任列表。当前支持 OpenRouter、xAI、Groq、Together、Fireworks、Mistral、DeepSeek、DashScope、SiliconFlow、Hugging Face、Kimi 开放平台与 Kimi Coding Plan。');
   }
 
   if (!/\/(responses|chat\/completions)\/?$/.test(url.pathname)) {

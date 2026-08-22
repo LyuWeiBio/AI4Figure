@@ -14,6 +14,8 @@ export type PublicCredential = {
   contextTokens: number;
   maxOutputTokens: number;
   keyHint: string;
+  verifiedAt?: string;
+  verifiedLatencyMs?: number;
   createdAt: string;
   updatedAt: string;
 };
