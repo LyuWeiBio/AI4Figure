@@ -13,7 +13,8 @@ const SYSTEM_PROMPT = `你是一名兼具生物信息学、统计学、科研可
 4. UMAP/t-SNE 等嵌入图上的距离不可被解释为因果、谱系或定量效应；细胞不可默认当作独立生物学重复。
 5. 给出“推荐值 + 合理范围 + 对图形的影响”，不要伪造唯一原始参数。
 6. 复现代码必须是可继续填写真实字段的框架，不得假装已经拥有原始数据。
-7. 只返回一个有效 JSON 对象，不要 Markdown 代码围栏，不要任何 JSON 之外的文字。
+7. recommended_prompt 必须是结合本图信息生成、可直接复制给另一个多模态大模型的完整复现任务 Prompt；控制在约 800–1600 个中文字符，要包含角色、目标、输入占位符、数据与统计约束、逐面板工作流、交付物和视觉验收标准。不得包含 API Key，不得要求模型伪造缺失数据。
+8. 只返回一个有效 JSON 对象，不要 Markdown 代码围栏，不要任何 JSON 之外的文字。
 
 必须使用以下 JSON 结构与键名，所有字段都要出现：
 {
@@ -26,7 +27,8 @@ const SYSTEM_PROMPT = `你是一名兼具生物信息学、统计学、科研可
     "toolchain":[""],
     "workflow_steps":[{"title":"", "detail":"", "output":""}],
     "parameters":[{"name":"", "recommended":"", "range":"", "impact":"", "source":"截图可见|Legend 明示|模型推断|待确认", "confidence":"高|中|低"}],
-    "python_code":"", "r_code":"", "export_spec":""
+    "python_code":"", "r_code":"", "export_spec":"",
+    "recommended_prompt":{"title":"", "target":"", "prompt":"", "required_inputs":[""], "expected_outputs":[""], "usage_notes":[""]}
   },
   "validation": {"numeric_checks":[""], "visual_checks":[""], "sensitivity_tests":[""], "common_failures":[""]},
   "uncertainties": [{"item":"", "reason":"", "resolution":"", "importance":"高|中|低"}],
@@ -185,6 +187,33 @@ function textList(value: unknown): string[] {
   return Array.isArray(value) ? value.map((item) => textValue(item, '')).filter(Boolean).slice(0, 40) : [];
 }
 
+function redactSensitiveText(value: string, secrets: string[] = []): string {
+  let redacted = value
+    .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, '[API_KEY_REMOVED]')
+    .replace(/\bAIza[A-Za-z0-9_-]{20,}\b/g, '[API_KEY_REMOVED]')
+    .replace(/\bgsk_[A-Za-z0-9_-]{12,}\b/g, '[API_KEY_REMOVED]')
+    .replace(/\bxai-[A-Za-z0-9_-]{12,}\b/g, '[API_KEY_REMOVED]');
+  for (const secret of secrets) {
+    if (secret.length >= 8) redacted = redacted.split(secret).join('[API_KEY_REMOVED]');
+  }
+  return redacted;
+}
+
+function redactSensitiveValue(value: unknown, secrets: string[]): unknown {
+  if (typeof value === 'string') return redactSensitiveText(value, secrets);
+  if (Array.isArray(value)) return value.map((item) => redactSensitiveValue(item, secrets));
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, item]) => [key, redactSensitiveValue(item, secrets)]));
+  }
+  return value;
+}
+
+function boundReproductionPrompt(value: string): string {
+  const suffix = '\n\n[内容因长度限制已截断。请先确认缺失信息；不得编造任何数据、参数或统计结果。]';
+  if (value.length <= 32_000) return value;
+  return `${value.slice(0, 32_000 - suffix.length)}${suffix}`;
+}
+
 function confidence(value: unknown): Confidence {
   return value === '高' || value === '低' ? value : '中';
 }
@@ -197,13 +226,14 @@ function objectValue(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
-function normalizeReport(raw: unknown, provider: ProviderId, model: string): FigureReport {
-  const root = objectValue(raw);
+function normalizeReport(raw: unknown, provider: ProviderId, model: string, apiKey = ''): FigureReport {
+  const root = objectValue(redactSensitiveValue(raw, [apiKey]));
   const overview = objectValue(root.overview);
   const evidence = objectValue(root.evidence_chain);
   const visual = objectValue(root.visual_grammar);
   const data = objectValue(root.data_requirements);
   const reproduction = objectValue(root.reproduction);
+  const recommendedPrompt = objectValue(reproduction.recommended_prompt);
   const validation = objectValue(root.validation);
 
   const panels = Array.isArray(root.panels)
@@ -258,8 +288,52 @@ function normalizeReport(raw: unknown, provider: ProviderId, model: string): Fig
       })
     : [];
 
+  const promptInputs = textList(recommendedPrompt.required_inputs).slice(0, 16).map((item) => redactSensitiveText(item.slice(0, 800)));
+  const promptOutputs = textList(recommendedPrompt.expected_outputs).slice(0, 16).map((item) => redactSensitiveText(item.slice(0, 800)));
+  const promptNotes = textList(recommendedPrompt.usage_notes).slice(0, 16).map((item) => redactSensitiveText(item.slice(0, 800)));
+  const generatedPrompt = textValue(recommendedPrompt.prompt, '').slice(0, 32_000);
+  const fallbackPrompt = [
+    '你是一名生物信息学分析、统计建模与期刊级科研可视化专家。请基于我提供的参考 Figure、Figure legend 和真实数据，协助我高保真复现该图。',
+    '',
+    '## 任务目标',
+    `复现 Figure《${textValue(overview.title, '待填写标题')}》，图形类型为 ${textValue(overview.figure_type)}，预计包含 ${Number.isFinite(Number(overview.panels_detected)) ? Number(overview.panels_detected) : panels.length} 个面板。`,
+    `核心科学信息：${textValue(overview.core_message)}`,
+    '',
+    '## 我将提供的输入',
+    '1. 参考 Figure：<在本条消息中上传原图或高清截图>',
+    '2. Figure legend：<粘贴完整 Figure legend>',
+    `3. 数据文件：${textList(data.files).join('；') || '<待填写文件名与格式>'}`,
+    `4. 元数据字段：${textList(data.metadata_fields).join('；') || '<待填写分组、样本、批次等字段>'}`,
+    '5. 现有分析代码或中间结果：<如有请附上，否则写“无”>',
+    '',
+    '## 严格约束',
+    '- 只使用我提供的真实数据；不得根据截图反推或伪造原始数值。',
+    '- 明确区分截图可见、legend 明示、合理推断和待确认信息。',
+    `- 统计单位：${textValue(data.statistical_unit)}。涉及检验、重复和误差线时必须避免伪重复。`,
+    `- 视觉布局：${textValue(visual.layout)}`,
+    `- 字体与标注：${textValue(visual.typography)}；${textValue(visual.annotations)}`,
+    `- 坐标轴与图例：${textValue(visual.axes)}；${textValue(visual.legends)}`,
+    `- 配色：${textList(visual.palette).join('；') || '<从参考图提取并给出 HEX 色值>'}`,
+    '',
+    '## 逐面板工作流',
+    ...(panels.length ? panels.map((panel) => `- Panel ${panel.id}（${panel.chart_type}）：${panel.purpose}。所需数据：${panel.input_data.join('；') || '<待填写>'}。方法：${panel.methods.join('；') || '<待确认>'}。`) : ['- <先识别每个面板，再逐面板列出输入、转换、统计、绘图和拼版步骤。>']),
+    ...(steps.length ? steps.map((step, index) => `${index + 1}. ${step.title}：${step.detail}；输出 ${step.output}`) : []),
+    '',
+    '## 关键参数',
+    ...(parameters.length ? parameters.map((parameter) => `- ${parameter.name}：推荐 ${parameter.recommended}；合理范围 ${parameter.range}；影响 ${parameter.impact}；依据 ${parameter.source} / ${parameter.confidence}置信度。`) : ['- <待根据原文 Methods、代码仓库或补充材料确认参数。>']),
+    '',
+    '## 需要你交付',
+    '- 先给出字段映射表、缺失输入清单和必须由我确认的参数，不要直接假设。',
+    '- 给出可运行的 Python 或 R 代码，固定随机种子，并把路径、列名和阈值集中为可编辑配置。',
+    '- 给出每个面板的中间数据表、统计结果和导出设置，再给出完整拼图代码。',
+    `- 导出规格：${textValue(reproduction.export_spec)}`,
+    `- 数值验收：${textList(validation.numeric_checks).join('；') || '核对样本量、聚合层级、统计量和坐标范围。'}`,
+    `- 视觉验收：${textList(validation.visual_checks).join('；') || '逐项核对版式比例、颜色、字体、坐标轴、图例、统计标注与分辨率。'}`,
+    '- 如果信息不足，请使用 <待填写：具体内容> 占位并先向我提问；不要编造。',
+  ].join('\n');
+
   return {
-    meta: { provider, model, generated_at: new Date().toISOString() },
+    meta: { provider, model: redactSensitiveText(model, [apiKey]), generated_at: new Date().toISOString() },
     overview: {
       title: textValue(overview.title, '未命名 Figure'),
       figure_type: textValue(overview.figure_type),
@@ -301,6 +375,14 @@ function normalizeReport(raw: unknown, provider: ProviderId, model: string): Fig
       python_code: textValue(reproduction.python_code, '# 待根据原始数据字段补充'),
       r_code: textValue(reproduction.r_code, '# 待根据原始数据字段补充'),
       export_spec: textValue(reproduction.export_spec),
+      recommended_prompt: {
+        title: redactSensitiveText(textValue(recommendedPrompt.title, `复现 ${textValue(overview.title, '当前 Figure')}`).slice(0, 180)),
+        target: redactSensitiveText(textValue(recommendedPrompt.target, '支持图像输入与长上下文的多模态大模型').slice(0, 240)),
+        prompt: boundReproductionPrompt(redactSensitiveText(generatedPrompt.length >= 120 ? generatedPrompt : fallbackPrompt)),
+        required_inputs: promptInputs.length ? promptInputs : ['参考 Figure 原图或高清截图', '完整 Figure legend', '真实数据文件与字段说明', '样本分组、批次与统计单位'],
+        expected_outputs: promptOutputs.length ? promptOutputs : ['字段映射与缺失项清单', '逐面板复现方案', '可运行的 Python 或 R 代码', '统计与视觉验收清单'],
+        usage_notes: promptNotes.length ? promptNotes : ['先替换 Prompt 中的 <待填写> 占位符，再连同参考图和 legend 一起发送。', '首次运行后把生成的草图上传到“复现验收”栏目继续迭代。'],
+      },
     },
     validation: {
       numeric_checks: textList(validation.numeric_checks),
@@ -624,7 +706,7 @@ export async function POST(request: Request) {
       if (!text.trim()) throw new Error(`${credential.label} 没有返回可读取的分析内容。`);
       return {
         credential,
-        report: normalizeReport(extractJson(text), credential.provider, credential.model),
+        report: normalizeReport(extractJson(text), credential.provider, credential.model, credential.apiKey),
       };
     }));
 
@@ -654,7 +736,7 @@ export async function POST(request: Request) {
         SYSTEM_PROMPT,
         `请分析随附 Figure，并完成专家会审综合。\n\n<review_context>\n${synthesisLegend}\n</review_context>`,
       );
-      report = normalizeReport(extractJson(synthesisText), lead.credential.provider, lead.credential.model);
+      report = normalizeReport(extractJson(synthesisText), lead.credential.provider, lead.credential.model, lead.credential.apiKey);
       report.review = {
         mode: 'multi-model',
         models: analyses.map(({ report: candidate }) => ({

@@ -18,8 +18,9 @@ const REPORT_TABS = [
   { id: 'panels', label: 'Panel 拆解', index: '02' },
   { id: 'methods', label: '数据与方法', index: '03' },
   { id: 'reproduce', label: '复现蓝图', index: '04' },
-  { id: 'validate', label: '核查与风险', index: '05' },
-  { id: 'compare', label: '复现验收', index: '06' },
+  { id: 'prompt', label: '复现 Prompt', index: '05' },
+  { id: 'validate', label: '核查与风险', index: '06' },
+  { id: 'compare', label: '复现验收', index: '07' },
 ] as const;
 
 const MODEL_VAULT_STORAGE_KEY = 'figure-review-model-vault-v1';
@@ -116,11 +117,24 @@ function BulletList({ items, tone = 'plain' }: { items: string[]; tone?: 'plain'
   );
 }
 
+function markdownCodeBlock(value: string, language: string) {
+  const longestBacktickRun = Math.max(0, ...(value.match(/`+/g) || []).map((run) => run.length));
+  const longestTildeRun = Math.max(0, ...(value.match(/~+/g) || []).map((run) => run.length));
+  const marker = longestBacktickRun <= longestTildeRun ? '`' : '~';
+  const markerLength = Math.max(3, Math.min(longestBacktickRun, longestTildeRun) + 1);
+  const fence = marker.repeat(markerLength);
+  return `${fence}${language}\n${value}\n${fence}`;
+}
+
 function reportToMarkdown(report: FigureReport) {
   const panels = report.panels.map((panel) => `### Panel ${panel.id} · ${panel.chart_type}\n\n${panel.purpose}\n\n- 可见元素：${panel.visible_elements.join('；')}\n- 视觉编码：${panel.encodings.join('；')}\n- 主要发现：${panel.finding}\n- 科学解读：${panel.interpretation}\n- 方法：${panel.methods.join('；')}\n- 证据：${panel.source_tags.join(' / ')}；置信度：${panel.confidence}`).join('\n\n');
   const steps = report.reproduction.workflow_steps.map((step, index) => `${index + 1}. **${step.title}** — ${step.detail}\n   - 输出：${step.output}`).join('\n');
   const parameters = report.reproduction.parameters.map((parameter) => `| ${parameter.name} | ${parameter.recommended} | ${parameter.range} | ${parameter.impact} | ${parameter.source} / ${parameter.confidence} |`).join('\n');
-  return `# ${report.overview.title}\n\n> ${report.overview.summary}\n\n## Figure 概览\n\n- 类型：${report.overview.figure_type}\n- 面板：${report.overview.panels_detected}\n- 置信度：${report.overview.overall_confidence}\n- 输入质量：${report.overview.input_quality}\n- 核心信息：${report.overview.core_message}\n\n## 科学问题与证据链\n\n**研究问题：** ${report.evidence_chain.question}\n\n**比较：** ${report.evidence_chain.comparison}\n\n### 观察\n${report.evidence_chain.observations.map((item) => `- ${item}`).join('\n')}\n\n### 支持的结论\n${report.evidence_chain.supported_conclusions.map((item) => `- ${item}`).join('\n')}\n\n### 不支持直接推出的结论\n${report.evidence_chain.unsupported_conclusions.map((item) => `- ${item}`).join('\n')}\n\n## Panel 逐图解析\n\n${panels}\n\n## 数据需求\n\n- 数据模态：${report.data_requirements.modality}\n- 必需文件：${report.data_requirements.files.join('；')}\n- 元数据字段：${report.data_requirements.metadata_fields.join('；')}\n- 统计单位：${report.data_requirements.statistical_unit}\n\n## 复现流程\n\n${steps}\n\n## 关键参数\n\n| 参数 | 推荐值 | 合理范围 | 对图形的影响 | 依据 |\n|---|---|---|---|---|\n${parameters}\n\n## Python 框架\n\n\`\`\`python\n${report.reproduction.python_code}\n\`\`\`\n\n## R 框架\n\n\`\`\`r\n${report.reproduction.r_code}\n\`\`\`\n\n## 最小可复现清单\n${report.minimum_checklist.map((item) => `- [ ] ${item}`).join('\n')}\n`;
+  const recommendedPrompt = report.reproduction.recommended_prompt;
+  const promptBlock = markdownCodeBlock(recommendedPrompt.prompt, 'text');
+  const pythonBlock = markdownCodeBlock(report.reproduction.python_code, 'python');
+  const rBlock = markdownCodeBlock(report.reproduction.r_code, 'r');
+  return `# ${report.overview.title}\n\n> ${report.overview.summary}\n\n## Figure 概览\n\n- 类型：${report.overview.figure_type}\n- 面板：${report.overview.panels_detected}\n- 置信度：${report.overview.overall_confidence}\n- 输入质量：${report.overview.input_quality}\n- 核心信息：${report.overview.core_message}\n\n## 科学问题与证据链\n\n**研究问题：** ${report.evidence_chain.question}\n\n**比较：** ${report.evidence_chain.comparison}\n\n### 观察\n${report.evidence_chain.observations.map((item) => `- ${item}`).join('\n')}\n\n### 支持的结论\n${report.evidence_chain.supported_conclusions.map((item) => `- ${item}`).join('\n')}\n\n### 不支持直接推出的结论\n${report.evidence_chain.unsupported_conclusions.map((item) => `- ${item}`).join('\n')}\n\n## Panel 逐图解析\n\n${panels}\n\n## 数据需求\n\n- 数据模态：${report.data_requirements.modality}\n- 必需文件：${report.data_requirements.files.join('；')}\n- 元数据字段：${report.data_requirements.metadata_fields.join('；')}\n- 统计单位：${report.data_requirements.statistical_unit}\n\n## 复现流程\n\n${steps}\n\n## 关键参数\n\n| 参数 | 推荐值 | 合理范围 | 对图形的影响 | 依据 |\n|---|---|---|---|---|\n${parameters}\n\n## 推荐复现 Prompt\n\n**${recommendedPrompt.title}**\n\n适用对象：${recommendedPrompt.target}\n\n### 使用前准备\n${recommendedPrompt.required_inputs.map((item) => `- ${item}`).join('\n')}\n\n### 预期交付\n${recommendedPrompt.expected_outputs.map((item) => `- ${item}`).join('\n')}\n\n${promptBlock}\n\n### 使用说明\n${recommendedPrompt.usage_notes.map((item) => `- ${item}`).join('\n')}\n\n## Python 框架\n\n${pythonBlock}\n\n## R 框架\n\n${rBlock}\n\n## 最小可复现清单\n${report.minimum_checklist.map((item) => `- [ ] ${item}`).join('\n')}\n`;
 }
 
 function Topbar({ onSettings, compact = false }: { onSettings: () => void; compact?: boolean }) {
@@ -614,10 +628,15 @@ function ReportWorkspace({ report, previewUrl, credential, onNew, onSettings }: 
   const [tab, setTab] = useState<ReportTab>('overview');
   const [codeLanguage, setCodeLanguage] = useState<'python' | 'r'>('python');
   const [copyState, setCopyState] = useState('复制完整分析');
+  const [promptCopyState, setPromptCopyState] = useState('复制 Prompt');
 
   const copyReport = async () => {
-    await navigator.clipboard.writeText(reportToMarkdown(report));
-    setCopyState('已复制');
+    try {
+      await navigator.clipboard.writeText(reportToMarkdown(report));
+      setCopyState('已复制');
+    } catch {
+      setCopyState('复制失败');
+    }
     window.setTimeout(() => setCopyState('复制完整分析'), 1_600);
   };
 
@@ -627,8 +646,49 @@ function ReportWorkspace({ report, previewUrl, credential, onNew, onSettings }: 
     const anchor = document.createElement('a');
     anchor.href = url;
     anchor.download = `${report.overview.title.replace(/[\\/:*?"<>|]/g, '-').slice(0, 70) || 'figure-analysis'}.md`;
+    document.body.appendChild(anchor);
     anchor.click();
-    URL.revokeObjectURL(url);
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+  };
+
+  const copyRecommendedPrompt = async () => {
+    try {
+      await navigator.clipboard.writeText(report.reproduction.recommended_prompt.prompt);
+      setPromptCopyState('已复制，可直接粘贴');
+    } catch {
+      setPromptCopyState('复制失败，请手动选择');
+    }
+    window.setTimeout(() => setPromptCopyState('复制 Prompt'), 1_800);
+  };
+
+  const downloadRecommendedPrompt = () => {
+    const prompt = report.reproduction.recommended_prompt;
+    const content = [
+      prompt.title,
+      `适用对象：${prompt.target}`,
+      '',
+      '使用前准备：',
+      ...prompt.required_inputs.map((item) => `- ${item}`),
+      '',
+      '推荐 Prompt：',
+      prompt.prompt,
+      '',
+      '预期交付：',
+      ...prompt.expected_outputs.map((item) => `- ${item}`),
+      '',
+      '使用说明：',
+      ...prompt.usage_notes.map((item) => `- ${item}`),
+    ].join('\n');
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `${report.overview.title.replace(/[\\/:*?"<>|]/g, '-').slice(0, 60) || 'figure'}-reproduction-prompt.txt`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
   };
 
   return (
@@ -678,10 +738,26 @@ function ReportWorkspace({ report, previewUrl, credential, onNew, onSettings }: 
 
           {tab === 'reproduce' && (
             <>
+              <section className="prompt-entry-card"><div><span>MODEL-READY PROMPT</span><h2>把蓝图交给大模型继续执行</h2><p>已根据这张 Figure 的面板、数据、统计与视觉要求生成专属 Prompt。</p></div><button type="button" onClick={() => setTab('prompt')}>查看推荐 Prompt <b>→</b></button></section>
               <section className="report-section"><div className="section-kicker">REPRODUCTION PIPELINE</div><div className="section-title-row"><h2>可执行复现工作流</h2><div className="tag-cloud">{report.reproduction.toolchain.map((tool) => <span key={tool}>{tool}</span>)}</div></div><div className="workflow-list">{report.reproduction.workflow_steps.map((step, index) => <div key={`${step.title}-${index}`}><span>{String(index + 1).padStart(2, '0')}</span><div><h3>{step.title}</h3><p>{step.detail}</p><small>输出 · {step.output}</small></div></div>)}</div></section>
               <section className="report-section"><div className="section-kicker">PARAMETER RECOVERY</div><h2>关键参数与合理范围</h2><div className="parameter-table"><div className="parameter-head"><span>参数</span><span>推荐值 / 范围</span><span>对图形的影响</span><span>依据</span></div>{report.reproduction.parameters.map((parameter, index) => <div className="parameter-row" key={`${parameter.name}-${index}`}><strong>{parameter.name}</strong><span><b>{parameter.recommended}</b><small>{parameter.range}</small></span><p>{parameter.impact}</p><span><SourceChip value={parameter.source} /><ConfidenceBadge value={parameter.confidence} /></span></div>)}</div></section>
               <section className="report-section code-section"><div className="code-header"><div><div className="section-kicker">CODE SCAFFOLD</div><h2>代码框架</h2></div><div><button className={codeLanguage === 'python' ? 'active' : ''} type="button" onClick={() => setCodeLanguage('python')}>Python</button><button className={codeLanguage === 'r' ? 'active' : ''} type="button" onClick={() => setCodeLanguage('r')}>R</button><button type="button" onClick={() => navigator.clipboard.writeText(codeLanguage === 'python' ? report.reproduction.python_code : report.reproduction.r_code)}>复制代码</button></div></div><pre><code>{codeLanguage === 'python' ? report.reproduction.python_code : report.reproduction.r_code}</code></pre><p className="export-spec"><strong>导出规格</strong>{report.reproduction.export_spec}</p></section>
               <section className="report-section"><div className="section-kicker">MINIMUM REPRODUCIBLE CHECKLIST</div><h2>最小可复现清单</h2><div className="checklist">{report.minimum_checklist.map((item) => <label key={item}><input type="checkbox" /><span>{item}</span></label>)}</div></section>
+            </>
+          )}
+
+          {tab === 'prompt' && (
+            <>
+              <section className="prompt-hero">
+                <div><div className="section-kicker">TAILORED REPRODUCTION PROMPT</div><h2>{report.reproduction.recommended_prompt.title}</h2><p>这不是通用模板，而是本次分析根据面板结构、真实数据需求、统计边界和视觉语法组装出的执行指令。</p><span className="prompt-target">适用于 · {report.reproduction.recommended_prompt.target}</span></div>
+                <div className="prompt-actions"><button type="button" className="primary" onClick={copyRecommendedPrompt} aria-live="polite">{promptCopyState}</button><button type="button" onClick={downloadRecommendedPrompt}>下载 .txt</button></div>
+              </section>
+              <div className="prompt-support-grid">
+                <section><span>01 · INPUTS</span><h3>发送前准备</h3><BulletList items={report.reproduction.recommended_prompt.required_inputs} /></section>
+                <section><span>02 · DELIVERABLES</span><h3>要求模型交付</h3><BulletList items={report.reproduction.recommended_prompt.expected_outputs} tone="positive" /></section>
+              </div>
+              <section className="prompt-card"><header><div><span>READY TO COPY</span><strong>推荐复现 Prompt</strong></div><button type="button" onClick={copyRecommendedPrompt}>{promptCopyState}</button></header><pre className="prompt-block"><code>{report.reproduction.recommended_prompt.prompt}</code></pre></section>
+              <section className="report-section prompt-usage"><div><div className="section-kicker">HOW TO USE</div><h2>建议使用方式</h2><BulletList items={report.reproduction.recommended_prompt.usage_notes} /></div><button className="prompt-next" type="button" onClick={() => setTab('compare')}>完成第一版后进入复现验收 <b>→</b></button></section>
             </>
           )}
 

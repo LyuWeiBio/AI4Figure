@@ -89,6 +89,14 @@ export type FigureReport = {
     python_code: string;
     r_code: string;
     export_spec: string;
+    recommended_prompt: {
+      title: string;
+      target: string;
+      prompt: string;
+      required_inputs: string[];
+      expected_outputs: string[];
+      usage_notes: string[];
+    };
   };
   validation: {
     numeric_checks: string[];
