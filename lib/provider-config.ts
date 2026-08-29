@@ -1,11 +1,18 @@
 import type { ProviderId } from './types';
 
-export const PROVIDERS: Record<ProviderId, { label: string; defaultModel: string; keyPrefix: string; endpointHint: string }> = {
-  openai: { label: 'OpenAI Responses 协议', defaultModel: 'gpt-5.4', keyPrefix: 'sk-', endpointHint: '自动补全 /responses' },
-  anthropic: { label: 'Anthropic Messages 协议', defaultModel: 'claude-sonnet-5', keyPrefix: 'sk-ant-', endpointHint: '自动补全 /messages' },
-  gemini: { label: 'Gemini Interactions 协议', defaultModel: 'gemini-3.7-flash', keyPrefix: 'AIza', endpointHint: '自动补全 /interactions' },
-  kimi: { label: 'Kimi / Coding Plan', defaultModel: 'k3', keyPrefix: 'sk-kimi-', endpointHint: '自动补全 /chat/completions' },
-  compatible: { label: 'OpenAI 兼容协议', defaultModel: '', keyPrefix: '', endpointHint: '默认补全 /chat/completions' },
+export const PROVIDERS: Record<ProviderId, { label: string; defaultModel: string; defaultEndpoint: string; keyPrefix: string; endpointHint: string }> = {
+  openai: { label: 'OpenAI Responses 协议', defaultModel: 'gpt-5.6-terra', defaultEndpoint: 'https://api.openai.com/v1', keyPrefix: 'sk-', endpointHint: '官方地址，自动补全 /responses' },
+  anthropic: { label: 'Anthropic Messages 协议', defaultModel: 'claude-sonnet-5', defaultEndpoint: 'https://api.anthropic.com/v1', keyPrefix: 'sk-ant-', endpointHint: '官方地址，自动补全 /messages' },
+  gemini: { label: 'Gemini Interactions 协议', defaultModel: 'gemini-3.7-flash', defaultEndpoint: 'https://generativelanguage.googleapis.com/v1beta', keyPrefix: 'AIza', endpointHint: '官方地址，自动补全 /interactions' },
+  kimi: { label: 'Kimi / Coding Plan', defaultModel: 'k3', defaultEndpoint: 'https://api.kimi.com/coding/v1', keyPrefix: 'sk-kimi-', endpointHint: '官方地址，自动补全 /chat/completions' },
+  compatible: { label: 'OpenAI 兼容协议', defaultModel: '', defaultEndpoint: '', keyPrefix: '', endpointHint: '默认补全 /chat/completions；主机须由本地环境变量放行' },
+};
+
+export const OFFICIAL_PROVIDER_HOSTS: Record<Exclude<ProviderId, 'compatible'>, readonly string[]> = {
+  openai: ['api.openai.com'],
+  anthropic: ['api.anthropic.com'],
+  gemini: ['generativelanguage.googleapis.com'],
+  kimi: ['api.kimi.com', 'api.moonshot.ai', 'api.moonshot.cn'],
 };
 
 const ENDPOINT_SUFFIX: Record<Exclude<ProviderId, 'compatible'>, string> = {
@@ -30,6 +37,7 @@ function validatePublicHttpsUrl(value: string): URL {
   if (url.search || url.hash) throw new Error('API Base URL 不能包含查询参数或片段。');
 
   const host = url.hostname.toLowerCase();
+  if (host.endsWith('.')) throw new Error('API Base URL 的域名不能以句点结尾。');
   const forbidden =
     !host.includes('.') ||
     host === 'localhost' ||
@@ -64,6 +72,10 @@ export function resolveProviderEndpoint(provider: ProviderId, value: string): st
   if (provider === 'compatible') {
     if (hasSuffix(pathname, 'responses') || hasSuffix(pathname, 'chat/completions')) return url.toString().replace(/\/$/, '');
     return `${url.toString().replace(/\/$/, '')}/chat/completions`;
+  }
+
+  if (!OFFICIAL_PROVIDER_HOSTS[provider].includes(url.hostname.toLowerCase())) {
+    throw new Error('命名提供商只允许其官方 API 主机；代理或企业网关请使用“OpenAI 兼容协议”。');
   }
 
   const expectedSuffix = ENDPOINT_SUFFIX[provider];

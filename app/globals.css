@@ -59,7 +59,7 @@ textarea:focus-visible {
 
 .app-shell,
 .report-shell {
-  min-height: 100vh;
+  min-height: 100dvh;
 }
 
 .app-shell {
@@ -156,6 +156,45 @@ textarea:focus-visible {
   background: #fff7f7;
   color: var(--danger);
   font-size: var(--text-small);
+}
+
+.workspace-conflict-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.workspace-conflict-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 8px;
+}
+
+.workspace-conflict-actions button {
+  min-height: 34px;
+  padding: 0 12px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  background: #fff;
+  color: inherit;
+  cursor: pointer;
+}
+
+.workspace-conflict-actions button:disabled {
+  cursor: wait;
+  opacity: .6;
+}
+
+@media (max-width: 720px) {
+  .workspace-conflict-alert {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .workspace-conflict-actions {
+    flex-wrap: wrap;
+  }
 }
 
 /* Intake */
@@ -702,6 +741,32 @@ input::placeholder {
   line-height: 1.55;
 }
 
+.analysis-stage {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 10px 0 7px;
+  color: var(--muted);
+  font-size: var(--text-small);
+  line-height: 1.5;
+}
+
+.analysis-stage strong {
+  flex: 0 0 auto;
+  color: var(--ink);
+}
+
+.cancel-analysis {
+  width: 100%;
+  min-height: 38px;
+  margin-top: 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--danger);
+  cursor: pointer;
+}
+
 .analyze-button,
 .compare-button {
   width: 100%;
@@ -792,19 +857,35 @@ input::placeholder {
 }
 
 /* Model settings */
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 100;
+.settings-dialog {
+  width: 100vw;
+  max-width: none;
+  height: 100dvh;
+  max-height: none;
+  margin: 0;
+  padding: 28px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+}
+
+.settings-dialog[open] {
   display: grid;
   place-items: center;
-  padding: 28px;
+}
+
+.settings-dialog::backdrop {
   background: rgba(24, 29, 26, .58);
+  backdrop-filter: blur(2px);
+}
+
+body:has(.settings-dialog[open]) {
+  overflow: hidden;
 }
 
 .settings-modal {
   width: min(1060px, 100%);
-  max-height: min(850px, calc(100vh - 56px));
+  max-height: min(850px, calc(100dvh - 56px));
   overflow: auto;
   border: 1px solid var(--line-strong);
   border-radius: 7px;
@@ -1020,6 +1101,19 @@ input::placeholder {
   border: 0;
 }
 
+.credential-form .credential-form-lock {
+  min-width: 0;
+  margin: 0;
+}
+
+.field-legend {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--ink);
+  font-size: var(--text-small);
+  font-weight: 650;
+}
+
 .credential-form legend,
 .credential-form label > span {
   display: block;
@@ -1089,6 +1183,35 @@ input::placeholder {
   color: var(--muted);
   font-size: var(--text-meta);
   line-height: 1.5;
+}
+
+.credential-form .remember-key {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 9px;
+  padding: 10px 11px;
+  border: 1px solid #e1c98e;
+  border-radius: 4px;
+  background: #fffaf0;
+}
+
+.credential-form .remember-key > input {
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+}
+
+.credential-form .remember-key strong,
+.credential-form .remember-key small {
+  display: block;
+}
+
+.credential-form .remember-key small {
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: var(--text-meta);
+  line-height: 1.45;
 }
 
 .advanced-controls {
@@ -1394,6 +1517,19 @@ input::placeholder {
   border: 1px solid #c7d4ce;
   border-radius: 5px;
   background: var(--accent-soft);
+}
+
+.review-warnings {
+  padding: 14px 18px;
+  border: 1px solid #e1c98e;
+  border-radius: 5px;
+  background: #fffaf0;
+}
+
+.review-warnings > strong {
+  display: block;
+  margin-bottom: 7px;
+  font-size: var(--text-small);
 }
 
 .review-summary > div:first-child > span {
@@ -2307,6 +2443,15 @@ input::placeholder {
   margin-top: 11px;
 }
 
+.compare-actions {
+  display: grid;
+  gap: 7px;
+}
+
+.compare-actions .cancel-analysis {
+  margin-top: 0;
+}
+
 .comparison-results {
   margin-top: 22px;
 }
@@ -2601,13 +2746,13 @@ input::placeholder {
     height: 330px;
   }
 
-  .modal-backdrop {
+  .settings-dialog {
     padding: 0;
   }
 
   .settings-modal {
-    min-height: 100vh;
-    max-height: 100vh;
+    min-height: 100dvh;
+    max-height: 100dvh;
     border: 0;
     border-radius: 0;
   }

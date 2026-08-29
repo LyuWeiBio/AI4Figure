@@ -1,0 +1,116 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { inspectFigure, prepareFigure } from '@/lib/client/image-pipeline';
+
+function rotatedJpegFile() {
+  const bytes = new Uint8Array(53);
+  bytes.set([
+    0xff, 0xd8,
+    0xff, 0xe1, 0x00, 0x22,
+    0x45, 0x78, 0x69, 0x66, 0x00, 0x00,
+    0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00,
+    0x01, 0x00,
+    0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+    0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x32, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00,
+    0xff, 0xd9,
+  ]);
+  return new File([bytes], 'rotated.jpg', { type: 'image/jpeg' });
+}
+
+function losslessWebpFile(width: number, height: number, alpha = false, version = 0) {
+  const widthBits = width - 1;
+  const heightBits = height - 1;
+  const bytes = new Uint8Array(30);
+  bytes.set(new TextEncoder().encode('RIFF'), 0);
+  bytes.set(new TextEncoder().encode('WEBP'), 8);
+  bytes.set(new TextEncoder().encode('VP8L'), 12);
+  bytes[20] = 0x2f;
+  bytes[21] = widthBits & 0xff;
+  bytes[22] = ((widthBits >> 8) & 0x3f) | ((heightBits & 0x03) << 6);
+  bytes[23] = (heightBits >> 2) & 0xff;
+  bytes[24] = ((heightBits >> 10) & 0x0f) | (alpha ? 0x10 : 0) | ((version & 0x07) << 5);
+  return new File([bytes], 'lossless.webp', { type: 'image/webp' });
+}
+
+class FakeFileReader {
+  result: string | ArrayBuffer | null = null;
+  onload: ((event: ProgressEvent<FileReader>) => void) | null = null;
+  onerror: ((event: ProgressEvent<FileReader>) => void) | null = null;
+  abort() {}
+  readAsDataURL() {
+    this.result = 'data:image/jpeg;base64,ZmFrZQ==';
+    queueMicrotask(() => this.onload?.({} as ProgressEvent<FileReader>));
+  }
+}
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe('client image preparation', () => {
+  it('parses lossless WebP dimensions without treating the alpha bit as height data', async () => {
+    await expect(inspectFigure(losslessWebpFile(1_237, 4_321, true))).resolves.toMatchObject({
+      width: 1_237,
+      height: 4_321,
+    });
+  });
+
+  it('rejects a lossless WebP pixel bomb from its header before decoding', async () => {
+    const decode = vi.fn();
+    vi.stubGlobal('createImageBitmap', decode);
+    await expect(inspectFigure(losslessWebpFile(9_000, 9_000))).rejects.toThrow(/24 百万像素/);
+    expect(decode).not.toHaveBeenCalled();
+  });
+
+  it('rejects unsupported lossless WebP bitstream versions', async () => {
+    await expect(inspectFigure(losslessWebpFile(320, 240, false, 1))).rejects.toThrow(/尺寸头无法读取/);
+  });
+
+  it('uses orientation-aware decoded bitmap dimensions instead of raw JPEG SOF dimensions', async () => {
+    const canvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn().mockReturnValue({ fillStyle: '', fillRect: vi.fn(), drawImage: vi.fn() }),
+      toBlob: (callback: BlobCallback) => callback(new Blob(['small'], { type: 'image/jpeg' })),
+    };
+    const close = vi.fn();
+    const createBitmap = vi.fn().mockResolvedValue({ width: 50, height: 100, close });
+    vi.stubGlobal('createImageBitmap', createBitmap);
+    vi.stubGlobal('document', { createElement: vi.fn().mockReturnValue(canvas) });
+    vi.stubGlobal('FileReader', FakeFileReader);
+
+    const result = await prepareFigure(rotatedJpegFile());
+    expect(result).toMatchObject({ width: 50, height: 100, originalWidth: 50, originalHeight: 100 });
+    expect(canvas).toMatchObject({ width: 50, height: 100 });
+    expect(createBitmap).toHaveBeenCalledWith(expect.any(File), expect.objectContaining({
+      imageOrientation: 'from-image',
+      resizeWidth: 50,
+      resizeHeight: 100,
+      resizeQuality: 'high',
+    }));
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it('does not continue into canvas work after preprocessing is cancelled', async () => {
+    let resolveBitmap!: (bitmap: ImageBitmap) => void;
+    const bitmapPromise = new Promise<ImageBitmap>((resolve) => { resolveBitmap = resolve; });
+    const createElement = vi.fn();
+    vi.stubGlobal('createImageBitmap', vi.fn().mockReturnValue(bitmapPromise));
+    vi.stubGlobal('document', { createElement });
+    const controller = new AbortController();
+    const pending = prepareFigure(rotatedJpegFile(), controller.signal);
+    await vi.waitFor(() => expect(createImageBitmap).toHaveBeenCalled());
+    controller.abort();
+    resolveBitmap({ width: 50, height: 100, close: vi.fn() } as unknown as ImageBitmap);
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(createElement).not.toHaveBeenCalled();
+  });
+
+  it('rejects a decoder that ignores EXIF orientation instead of stretching the image', async () => {
+    const close = vi.fn();
+    const createElement = vi.fn();
+    vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 100, height: 50, close }));
+    vi.stubGlobal('document', { createElement });
+    await expect(prepareFigure(rotatedJpegFile())).rejects.toThrow(/图片朝向/);
+    expect(createElement).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledOnce();
+  });
+});

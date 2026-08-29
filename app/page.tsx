@@ -1,9 +1,34 @@
 'use client';
 /* eslint-disable @next/next/no-img-element -- previews are user-supplied blob/data URLs */
 
-import { ChangeEvent, DragEvent, FormEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { ChangeEvent, DragEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { PROVIDERS, resolveProviderEndpoint } from '@/lib/provider-config';
-import type { ComparisonReport, Confidence, EvidenceSource, FigurePanel, FigureReport, ProviderId, PublicCredential, ReasoningEffort } from '@/lib/types';
+import { ApiRequestError, consumeAnalysisStream, requestJson } from '@/lib/client/api';
+import { commitCredentialVersioned, removeCredentialFromSnapshot, shouldApplyCredentialSnapshot, type CommitResult } from '@/lib/client/credential-state';
+import {
+  CREDENTIAL_VAULT_BROADCAST_CHANNEL,
+  CREDENTIAL_VAULT_LEGACY_CLEAR_KEY,
+  CREDENTIAL_VAULT_LEGACY_TOMBSTONE_PREFIX,
+  CREDENTIAL_VAULT_LEGACY_V1_KEY,
+  CREDENTIAL_VAULT_LEGACY_V1_SELECTION_KEY,
+  CREDENTIAL_VAULT_LEGACY_V2_PROFILE_KEY,
+  CREDENTIAL_VAULT_LEGACY_V2_SECRET_KEY,
+  CREDENTIAL_VAULT_LEGACY_V3_KEY,
+  CREDENTIAL_VAULT_LEGACY_SELECTION_KEY,
+  CREDENTIAL_VAULT_PULSE_KEY,
+  CREDENTIAL_VAULT_SOURCE_ID,
+  clearCredentialVault,
+  CredentialVaultCapacityError,
+  CredentialVaultConflictError,
+  CredentialVaultPartialClearError,
+  invalidateCredentialVaultOperations,
+  loadCredentialVault,
+  purgeSessionCredentialVault,
+  saveCredentialVault,
+} from '@/lib/client/credential-vault';
+import { inspectFigure, prepareFigure } from '@/lib/client/image-pipeline';
+import { clearWorkspace, loadWorkspace, resetCorruptWorkspace, saveWorkspace, WORKSPACE_BROADCAST_CHANNEL, WorkspaceConflictError } from '@/lib/client/workspace-store';
+import type { AnalysisPhase, ComparisonWorkspace, Confidence, ConnectionResult, EvidenceSource, FigurePanel, FigureReport, ModelCredential, ProviderId, ReasoningEffort, ReportTab, WorkspaceRecord } from '@/lib/types';
 
 const REPORT_TABS = [
   { id: 'overview', label: '概览' },
@@ -15,8 +40,6 @@ const REPORT_TABS = [
   { id: 'compare', label: '图像比对' },
 ] as const;
 
-const MODEL_VAULT_STORAGE_KEY = 'figure-review-model-vault-v1';
-const MODEL_SELECTION_STORAGE_KEY = 'figure-review-selected-model-v1';
 const REASONING_OPTIONS: Array<{ value: ReasoningEffort; label: string }> = [
   { value: 'default', label: '提供商默认' },
   { value: 'minimal', label: 'Minimal' },
@@ -27,56 +50,14 @@ const REASONING_OPTIONS: Array<{ value: ReasoningEffort; label: string }> = [
   { value: 'max', label: 'Max' },
 ];
 
-type ReportTab = (typeof REPORT_TABS)[number]['id'];
-
-type CredentialDraft = Pick<PublicCredential, 'provider' | 'model' | 'endpoint' | 'apiKey' | 'reasoningEffort' | 'contextTokens' | 'maxOutputTokens'>;
-
-type ConnectionResult = {
-  ok: true;
-  provider: ProviderId;
-  model: string;
-  endpoint: string;
-  latencyMs: number;
-  checkedAt: string;
-  note: string;
+type CredentialDraft = Pick<ModelCredential, 'provider' | 'model' | 'endpoint' | 'apiKey' | 'reasoningEffort' | 'contextTokens' | 'maxOutputTokens'>;
+type PendingWorkspaceWrite = { record: WorkspaceRecord | null; failureMessage: string; baseRevision: number | null };
+type WorkspaceConflictState = {
+  localRecord: WorkspaceRecord | null;
+  authoritativeRecord: WorkspaceRecord | null;
+  authoritativeRevision: number;
+  failureMessage: string;
 };
-
-function fileToDataUrl(file: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error('无法读取图片文件。'));
-    reader.readAsDataURL(file);
-  });
-}
-
-async function prepareFigure(file: File) {
-  const bitmap = await createImageBitmap(file);
-  const original = { width: bitmap.width, height: bitmap.height };
-  const maxSide = Math.max(bitmap.width, bitmap.height);
-
-  if (file.size <= 7_500_000 && maxSide <= 5_000 && ['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
-    bitmap.close();
-    return { dataUrl: await fileToDataUrl(file), ...original, optimized: false };
-  }
-
-  const scale = Math.min(1, 3_600 / maxSide);
-  const width = Math.max(1, Math.round(bitmap.width * scale));
-  const height = Math.max(1, Math.round(bitmap.height * scale));
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const context = canvas.getContext('2d');
-  if (!context) throw new Error('浏览器无法处理这张图片。');
-  context.fillStyle = '#ffffff';
-  context.fillRect(0, 0, width, height);
-  context.drawImage(bitmap, 0, 0, width, height);
-  bitmap.close();
-
-  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.95));
-  if (!blob) throw new Error('图片压缩失败。');
-  return { dataUrl: await fileToDataUrl(blob), width, height, optimized: true };
-}
 
 function confidenceClass(value: Confidence) {
   return value === '高' ? 'confidence-high' : value === '低' ? 'confidence-low' : 'confidence-mid';
@@ -100,6 +81,15 @@ function credentialHostname(endpoint: string | null) {
   }
 }
 
+function credentialFingerprint(credential: ModelCredential) {
+  return JSON.stringify([
+    credential.id, credential.label, credential.provider, credential.model, credential.endpoint,
+    credential.apiKey, credential.reasoningEffort, credential.contextTokens, credential.maxOutputTokens,
+    credential.keyHint, credential.secretPersistence, credential.verifiedAt, credential.verifiedLatencyMs,
+    credential.createdAt, credential.updatedAt,
+  ]);
+}
+
 function BulletList({ items, tone = 'plain' }: { items: string[]; tone?: 'plain' | 'positive' | 'caution' }) {
   if (!items.length) return <p className="empty-copy">暂无可靠信息</p>;
   return (
@@ -118,10 +108,14 @@ function markdownCodeBlock(value: string, language: string) {
   return `${fence}${language}\n${value}\n${fence}`;
 }
 
+function markdownTableCell(value: string) {
+  return value.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, '<br>');
+}
+
 function reportToMarkdown(report: FigureReport) {
   const panels = report.panels.map((panel) => `### Panel ${panel.id} · ${panel.chart_type}\n\n${panel.purpose}\n\n- 可见元素：${panel.visible_elements.join('；')}\n- 视觉编码：${panel.encodings.join('；')}\n- 主要发现：${panel.finding}\n- 科学解读：${panel.interpretation}\n- 方法：${panel.methods.join('；')}\n- 证据：${panel.source_tags.join(' / ')}；证据充分度：${panel.confidence}`).join('\n\n');
   const steps = report.reproduction.workflow_steps.map((step, index) => `${index + 1}. **${step.title}** — ${step.detail}\n   - 输出：${step.output}`).join('\n');
-  const parameters = report.reproduction.parameters.map((parameter) => `| ${parameter.name} | ${parameter.recommended} | ${parameter.range} | ${parameter.impact} | ${parameter.source} / ${parameter.confidence} |`).join('\n');
+  const parameters = report.reproduction.parameters.map((parameter) => `| ${markdownTableCell(parameter.name)} | ${markdownTableCell(parameter.recommended)} | ${markdownTableCell(parameter.range)} | ${markdownTableCell(parameter.impact)} | ${parameter.source} / ${parameter.confidence} |`).join('\n');
   const recommendedPrompt = report.reproduction.recommended_prompt;
   const promptBlock = markdownCodeBlock(recommendedPrompt.prompt, 'text');
   const pythonBlock = markdownCodeBlock(report.reproduction.python_code, 'python');
@@ -129,15 +123,15 @@ function reportToMarkdown(report: FigureReport) {
   return `# ${report.overview.title}\n\n> ${report.overview.summary}\n\n## Figure 概览\n\n- 类型：${report.overview.figure_type}\n- 面板：${report.overview.panels_detected}\n- 证据充分度：${report.overview.overall_confidence}\n- 输入质量：${report.overview.input_quality}\n- 核心信息：${report.overview.core_message}\n\n## 科学问题与证据链\n\n**研究问题：** ${report.evidence_chain.question}\n\n**比较：** ${report.evidence_chain.comparison}\n\n### 观察\n${report.evidence_chain.observations.map((item) => `- ${item}`).join('\n')}\n\n### 支持的结论\n${report.evidence_chain.supported_conclusions.map((item) => `- ${item}`).join('\n')}\n\n### 不支持直接推出的结论\n${report.evidence_chain.unsupported_conclusions.map((item) => `- ${item}`).join('\n')}\n\n## Panel 逐图解析\n\n${panels}\n\n## 数据需求\n\n- 数据模态：${report.data_requirements.modality}\n- 必需文件：${report.data_requirements.files.join('；')}\n- 元数据字段：${report.data_requirements.metadata_fields.join('；')}\n- 统计单位：${report.data_requirements.statistical_unit}\n\n## 复现流程\n\n${steps}\n\n## 关键参数\n\n| 参数 | 推荐值 | 合理范围 | 对图形的影响 | 依据 |\n|---|---|---|---|---|\n${parameters}\n\n## 推荐复现 Prompt\n\n**${recommendedPrompt.title}**\n\n适用对象：${recommendedPrompt.target}\n\n### 使用前准备\n${recommendedPrompt.required_inputs.map((item) => `- ${item}`).join('\n')}\n\n### 预期交付\n${recommendedPrompt.expected_outputs.map((item) => `- ${item}`).join('\n')}\n\n${promptBlock}\n\n### 使用说明\n${recommendedPrompt.usage_notes.map((item) => `- ${item}`).join('\n')}\n\n## Python 框架\n\n${pythonBlock}\n\n## R 框架\n\n${rBlock}\n\n## 最小可复现清单\n${report.minimum_checklist.map((item) => `- [ ] ${item}`).join('\n')}\n`;
 }
 
-function Topbar({ onSettings, compact = false }: { onSettings: () => void; compact?: boolean }) {
+function Topbar({ onSettings, onHome, compact = false }: { onSettings: () => void; onHome?: () => void; compact?: boolean }) {
   return (
     <header className={`topbar ${compact ? 'compact' : ''}`}>
-      <button className="brand brand-button" type="button" onClick={() => window.location.reload()} aria-label="科研 Figure 复现工作台首页">
+      <button className="brand brand-button" type="button" onClick={onHome || (() => window.scrollTo({ top: 0, behavior: 'smooth' }))} aria-label="科研 Figure 复现工作台首页">
         <strong>科研 Figure</strong><small>复现工作台</small>
       </button>
       <div className="topbar-center">生物图表分析与复现</div>
       <div className="topbar-actions">
-        <div className="security-note">密钥仅保存在当前浏览器</div>
+        <div className="security-note">密钥默认仅保留到本次浏览器会话结束</div>
         <button className="settings-button" type="button" onClick={onSettings}>模型设置</button>
       </div>
     </header>
@@ -145,41 +139,74 @@ function Topbar({ onSettings, compact = false }: { onSettings: () => void; compa
 }
 
 function CredentialSettings({
-  open,
   credentials,
+  locked,
+  canUseCredentials,
   onClose,
-  onChanged,
+  onCommit,
+  onRemove,
+  onClear,
 }: {
-  open: boolean;
-  credentials: PublicCredential[];
+  credentials: ModelCredential[];
+  locked: boolean;
+  canUseCredentials: () => boolean;
   onClose: () => void;
-  onChanged: (credentials: PublicCredential[]) => boolean;
+  onCommit: (credential: ModelCredential, expectedUpdatedAt?: string) => Promise<CommitResult>;
+  onRemove: (id: string) => Promise<boolean>;
+  onClear: () => Promise<void>;
 }) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const operationRef = useRef<AbortController | null>(null);
   const [provider, setProvider] = useState<ProviderId>('openai');
   const [label, setLabel] = useState(PROVIDERS.openai.label);
   const [model, setModel] = useState(PROVIDERS.openai.defaultModel);
-  const [endpoint, setEndpoint] = useState('');
+  const [endpoint, setEndpoint] = useState(PROVIDERS.openai.defaultEndpoint);
   const [apiKey, setApiKey] = useState('');
-  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('high');
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('medium');
   const [contextTokens, setContextTokens] = useState('128000');
-  const [maxOutputTokens, setMaxOutputTokens] = useState('16000');
+  const [maxOutputTokens, setMaxOutputTokens] = useState('8000');
+  const [rememberKey, setRememberKey] = useState(false);
   const [showKey, setShowKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingUpdatedAt, setEditingUpdatedAt] = useState<string | undefined>();
   const [validatedSignature, setValidatedSignature] = useState('');
   const [lastVerification, setLastVerification] = useState<ConnectionResult | null>(null);
   const [message, setMessage] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
+  const busy = saving || testing;
 
-  if (!open) return null;
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    dialog.showModal();
+    closeButtonRef.current?.focus();
+    return () => {
+      operationRef.current?.abort();
+      operationRef.current = null;
+      if (dialog.open) dialog.close();
+    };
+  }, []);
+
+  const close = () => {
+    operationRef.current?.abort();
+    setShowKey(false);
+    setApiKey('');
+    onClose();
+  };
 
   const changeProvider = (next: ProviderId) => {
     setProvider(next);
     setLabel(PROVIDERS[next].label);
     setModel(PROVIDERS[next].defaultModel);
-    setReasoningEffort(next === 'kimi' ? 'max' : 'high');
+    setReasoningEffort(next === 'kimi' ? 'high' : 'medium');
     setContextTokens(next === 'kimi' ? '1048576' : '128000');
-    setEndpoint('');
+    setMaxOutputTokens('8000');
+    setEndpoint(PROVIDERS[next].defaultEndpoint);
+    setApiKey('');
+    setShowKey(false);
+    setRememberKey(false);
     setValidatedSignature('');
     setLastVerification(null);
     setMessage(null);
@@ -198,9 +225,9 @@ function CredentialSettings({
       const parsedMaxOutputTokens = Number(maxOutputTokens);
       if (trimmedKey.length < 8) throw new Error('API Key 格式过短，请检查后重试。');
       if (!trimmedModel) throw new Error('请填写模型 ID。');
-      if (!Number.isInteger(parsedContextTokens) || parsedContextTokens < 8_192 || parsedContextTokens > 2_000_000) throw new Error('上下文预算需为 8,192–2,000,000 tokens。');
+      if (!Number.isInteger(parsedContextTokens) || parsedContextTokens < 32_768 || parsedContextTokens > 2_000_000) throw new Error('上下文预算需为 32,768–2,000,000 tokens。');
       if (!Number.isInteger(parsedMaxOutputTokens) || parsedMaxOutputTokens < 2_048 || parsedMaxOutputTokens > 131_072) throw new Error('最大输出需为 2,048–131,072 tokens。');
-      if (parsedMaxOutputTokens >= parsedContextTokens) throw new Error('最大输出 tokens 必须小于上下文预算。');
+      if (parsedMaxOutputTokens + 16_000 >= parsedContextTokens) throw new Error('最大输出需给系统提示、图片与输入至少预留 16,000 tokens。');
       const normalizedEndpoint = resolveProviderEndpoint(provider, endpoint);
       return {
         provider,
@@ -215,81 +242,107 @@ function CredentialSettings({
 
   const draftSignature = (draft: CredentialDraft) => JSON.stringify(draft);
 
-  const requestConnectionTest = async (draft: CredentialDraft): Promise<ConnectionResult> => {
-    const response = await fetch('/api/validate-connection', {
+  const requestConnectionTest = (draft: CredentialDraft, signal: AbortSignal) => requestJson<ConnectionResult>('/api/validate-connection', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(draft),
+      signal,
     });
-    const payload = await response.json().catch(() => ({})) as Partial<ConnectionResult> & { error?: string };
-    if (!response.ok || payload.ok !== true || typeof payload.latencyMs !== 'number' || typeof payload.checkedAt !== 'string') {
-      throw new Error(payload.error || '连通性验证失败，请检查提供商状态后重试。');
-    }
-    return payload as ConnectionResult;
-  };
 
   const testConnection = async () => {
+    if (locked || !canUseCredentials()) {
+      setMessage({ type: 'error', text: '凭据存储尚未安全核对；请先清除所有密钥或关闭后重试。' });
+      return;
+    }
+    const controller = new AbortController();
+    operationRef.current?.abort();
+    operationRef.current = controller;
     setTesting(true);
     setMessage(null);
     try {
       const draft = buildDraft();
-      const result = await requestConnectionTest(draft);
+      const result = await requestConnectionTest(draft, controller.signal);
+      if (controller.signal.aborted) return;
       setValidatedSignature(draftSignature(draft));
       setLastVerification(result);
-      setMessage({ type: 'success', text: `连接可用 · ${result.latencyMs.toLocaleString()} ms。${result.note}` });
+      setMessage({ type: 'success', text: `视觉与结构化输出可用 · ${result.latencyMs.toLocaleString()} ms。${result.note}` });
     } catch (error) {
+      if (controller.signal.aborted) return;
       setValidatedSignature('');
       setLastVerification(null);
       setMessage({ type: 'error', text: error instanceof Error ? error.message : '连通性验证失败。' });
     } finally {
-      setTesting(false);
+      if (operationRef.current === controller) {
+        operationRef.current = null;
+        setTesting(false);
+      }
     }
   };
 
   const save = async (event: FormEvent) => {
     event.preventDefault();
+    if (locked || !canUseCredentials()) {
+      setMessage({ type: 'error', text: '凭据存储尚未安全核对；本次验证未发送。请先清除所有密钥或关闭后重试。' });
+      return;
+    }
+    const controller = new AbortController();
+    operationRef.current?.abort();
+    operationRef.current = controller;
     setSaving(true);
     setMessage(null);
     try {
       const trimmedLabel = label.trim();
       if (!trimmedLabel) throw new Error('请填写配置名称。');
       const draft = buildDraft();
-      const signature = draftSignature(draft);
-      const verification = signature === validatedSignature && lastVerification
-        ? lastVerification
-        : await requestConnectionTest(draft);
       const now = new Date().toISOString();
       const existing = editingId ? credentials.find((item) => item.id === editingId) : undefined;
-      const credential: PublicCredential = {
+      if (editingId && !existing) throw new Error('该配置已被删除，连接验证未发送。');
+      const unverifiedCredential: ModelCredential = {
         id: existing?.id || crypto.randomUUID(),
         label: trimmedLabel,
         ...draft,
         keyHint: `•••• ${draft.apiKey.slice(-4)}`,
-        verifiedAt: verification.checkedAt,
-        verifiedLatencyMs: verification.latencyMs,
+        secretPersistence: rememberKey ? 'remembered' : 'session',
+        verifiedAt: existing?.verifiedAt,
+        verifiedLatencyMs: existing?.verifiedLatencyMs,
         createdAt: existing?.createdAt || now,
         updatedAt: now,
       };
-      const nextCredentials = existing
-        ? credentials.map((item) => item.id === existing.id ? credential : item)
-        : [credential, ...credentials].slice(0, 20);
-      if (!onChanged(nextCredentials)) {
-        throw new Error('浏览器拒绝保存配置，请检查隐私设置或本机存储空间。');
-      }
+      const preflight = commitCredentialVersioned(credentials, unverifiedCredential, editingId ? editingUpdatedAt : undefined);
+      if (!preflight.ok) throw new Error(preflight.reason === 'deleted' ? '配置已被删除，连接验证未发送。' : preflight.reason === 'conflict' ? '配置已在其他标签页发生变化，连接验证未发送。' : '模型配置已达到容量上限：会话与长期配置各最多 20 个；连接验证未发送。');
+      const signature = draftSignature(draft);
+      const verification = signature === validatedSignature && lastVerification
+        ? lastVerification
+        : await requestConnectionTest(draft, controller.signal);
+      if (controller.signal.aborted) return;
+      const credential: ModelCredential = {
+        ...unverifiedCredential,
+        verifiedAt: verification.checkedAt,
+        verifiedLatencyMs: verification.latencyMs,
+      };
+      const committed = await onCommit(credential, editingId ? editingUpdatedAt : undefined);
+      if (!committed.ok) throw new Error(committed.reason === 'deleted' ? '配置已被删除，验证结果不会重新插回。' : committed.reason === 'conflict' ? '配置已在验证期间发生变化，请重新编辑后保存。' : committed.reason === 'limit' ? '模型配置已达到容量上限：会话与长期配置各最多 20 个。' : '浏览器拒绝保存配置，请检查隐私设置或本机存储空间。');
       setApiKey('');
+      setShowKey(false);
       setEditingId(null);
+      setEditingUpdatedAt(undefined);
       setValidatedSignature('');
       setLastVerification(null);
-      setMessage({ type: 'success', text: `配置已验证并保存在当前浏览器（${verification.latencyMs.toLocaleString()} ms）。` });
+      setMessage({ type: 'success', text: `配置已通过视觉验证并${rememberKey ? '长期保存在此设备' : '保存到当前会话'}（${verification.latencyMs.toLocaleString()} ms）。` });
     } catch (error) {
+      if (controller.signal.aborted) return;
       setMessage({ type: 'error', text: error instanceof Error ? error.message : '保存失败。' });
     } finally {
-      setSaving(false);
+      if (operationRef.current === controller) {
+        operationRef.current = null;
+        setSaving(false);
+      }
     }
   };
 
-  const edit = (credential: PublicCredential) => {
+  const edit = (credential: ModelCredential) => {
     setEditingId(credential.id);
+    setEditingUpdatedAt(credential.updatedAt);
     setProvider(credential.provider);
     setLabel(credential.label);
     setModel(credential.model);
@@ -298,6 +351,7 @@ function CredentialSettings({
     setReasoningEffort(credential.reasoningEffort);
     setContextTokens(String(credential.contextTokens));
     setMaxOutputTokens(String(credential.maxOutputTokens));
+    setRememberKey(credential.secretPersistence === 'remembered');
     setShowKey(false);
     setValidatedSignature('');
     setLastVerification(null);
@@ -306,34 +360,58 @@ function CredentialSettings({
 
   const cancelEdit = () => {
     setEditingId(null);
+    setEditingUpdatedAt(undefined);
     setProvider('openai');
     setLabel(PROVIDERS.openai.label);
     setModel(PROVIDERS.openai.defaultModel);
-    setEndpoint('');
+    setEndpoint(PROVIDERS.openai.defaultEndpoint);
     setApiKey('');
-    setReasoningEffort('high');
+    setShowKey(false);
+    setRememberKey(false);
+    setReasoningEffort('medium');
     setContextTokens('128000');
-    setMaxOutputTokens('16000');
+    setMaxOutputTokens('8000');
     setValidatedSignature('');
     setLastVerification(null);
     setMessage(null);
   };
 
-  const remove = (credential: PublicCredential) => {
+  const remove = async (credential: ModelCredential) => {
     if (!window.confirm(`删除“${credential.label}”？报告正文会保留，但之后的图像对照需要重新添加配置。`)) return;
     setMessage(null);
-    if (!onChanged(credentials.filter((item) => item.id !== credential.id))) {
-      setMessage({ type: 'error', text: '浏览器拒绝更新配置，请检查隐私设置。' });
+    setSaving(true);
+    try {
+      if (!await onRemove(credential.id)) {
+        setMessage({ type: 'error', text: '浏览器拒绝更新配置，请检查隐私设置。' });
+        return;
+      }
+      if (editingId === credential.id) cancelEdit();
+    } finally {
+      setSaving(false);
     }
-    if (editingId === credential.id) cancelEdit();
+  };
+
+  const clearAll = async () => {
+    operationRef.current?.abort();
+    operationRef.current = null;
+    setApiKey('');
+    setShowKey(false);
+    setRememberKey(false);
+    setEditingId(null);
+    setEditingUpdatedAt(undefined);
+    setValidatedSignature('');
+    setLastVerification(null);
+    setSaving(true);
+    try { await onClear(); }
+    finally { setSaving(false); }
   };
 
   return (
-    <div className="modal-backdrop" role="presentation">
-      <section className="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <dialog ref={dialogRef} className="settings-dialog" aria-labelledby="settings-title" onCancel={(event) => { event.preventDefault(); close(); }}>
+      <section className="settings-modal">
         <header className="settings-header">
-          <div><span className="vault-kicker">模型连接</span><h2 id="settings-title">模型设置</h2><p>配置只保存在当前浏览器。更换电脑或浏览器后需要重新填写。</p></div>
-          <button type="button" onClick={onClose} aria-label="关闭模型设置">×</button>
+          <div><span className="vault-kicker">模型连接</span><h2 id="settings-title">模型设置</h2><p>密钥默认只保留到本次浏览器会话结束；可单独选择长期记住。</p></div>
+          <button ref={closeButtonRef} type="button" onClick={close} aria-label="关闭模型设置">×</button>
         </header>
 
         <div className="settings-grid">
@@ -343,57 +421,67 @@ function CredentialSettings({
               <article className="credential-card" key={credential.id}>
                 <div className={`provider-monogram provider-${credential.provider}`}>{credential.provider === 'compatible' ? 'API' : PROVIDERS[credential.provider].label.slice(0, 2)}</div>
                 <div><strong>{credential.label}</strong><span>{credential.model}</span><small>{credential.keyHint}{credential.endpoint ? ` · ${credentialHostname(credential.endpoint)}` : ''}</small><small>思考强度 {credential.reasoningEffort} · 上下文 {credential.contextTokens.toLocaleString()} · 输出 {credential.maxOutputTokens.toLocaleString()}</small>{credential.endpoint ? credential.verifiedAt && <small className="verified-mark">已验证{credential.verifiedLatencyMs ? ` · ${credential.verifiedLatencyMs.toLocaleString()} ms` : ''}</small> : <small className="endpoint-missing">需补充 Base URL</small>}</div>
-                <div className="credential-card-actions"><button type="button" onClick={() => edit(credential)} aria-label={`编辑 ${credential.label}`}>编辑</button><button type="button" onClick={() => remove(credential)} aria-label={`删除 ${credential.label}`}>删除</button></div>
+                <div className="credential-card-actions"><button type="button" disabled={busy || locked} onClick={() => edit(credential)} aria-label={`编辑 ${credential.label}`}>编辑</button><button type="button" disabled={busy || locked} onClick={() => { void remove(credential); }} aria-label={`删除 ${credential.label}`}>删除</button></div>
               </article>
             )) : (
               <div className="credential-empty"><strong>还没有模型配置</strong><p>在右侧添加一个支持图像输入的模型。保存后可继续复用。</p></div>
             )}
-            <div className="vault-note"><p><strong>密钥说明</strong>配置存放在浏览器本机，不同步到 ChatGPT，也不写入站点数据库；发起分析时才发送给你填写的接口地址。</p></div>
+            <div className="vault-note"><p><strong>密钥说明</strong>请求先到本机站点的 /api，再由服务端转发到已授权的模型端点；服务端不持久保存 Key、图片或图注。</p><button type="button" disabled={busy} onClick={() => { if (window.confirm('清除所有模型配置和密钥？此操作无法撤销。')) void clearAll(); }}>清除所有密钥</button></div>
           </div>
 
-          <form className="credential-form" onSubmit={save}>
+          <form className="credential-form" onSubmit={save} aria-busy={busy}>
+            {locked && <div className="form-message error" role="alert">当前凭据存储已锁定；编辑、连接测试与保存均不会发送。可关闭弹窗后重试，或使用左侧“清除所有密钥”重置。</div>}
+            <fieldset className="credential-form-lock" disabled={busy || locked}>
             <div className="section-label"><span>{editingId ? '编辑模型配置' : '添加模型配置'}</span>{editingId ? <button type="button" onClick={cancelEdit}>取消编辑</button> : <b>新增</b>}</div>
-            <fieldset>
-              <legend>接口格式</legend>
+            <div role="group" aria-labelledby="provider-format-label">
+              <span id="provider-format-label" className="field-legend">接口格式</span>
               <div className="provider-options">
                 {(Object.keys(PROVIDERS) as ProviderId[]).map((id) => (
-                  <button className={provider === id ? 'active' : ''} type="button" key={id} onClick={() => changeProvider(id)}>{PROVIDERS[id].label}</button>
+                  <button className={provider === id ? 'active' : ''} aria-pressed={provider === id} type="button" key={id} onClick={() => changeProvider(id)}>{PROVIDERS[id].label}</button>
                 ))}
               </div>
-            </fieldset>
+            </div>
             <div className="form-row two">
               <label><span>配置名称</span><input value={label} onChange={(event) => setLabel(event.target.value)} placeholder="例如 Kimi Coding" maxLength={60} required /></label>
               <label><span>模型 ID</span><input value={model} list={provider === 'kimi' ? 'kimi-coding-models' : undefined} onChange={(event) => { setModel(event.target.value); invalidateVerification(); }} placeholder={provider === 'kimi' ? '例如 k3' : '例如 gpt-5.4'} required /><datalist id="kimi-coding-models"><option value="k3" /><option value="k3-256k" /><option value="kimi-for-coding" /><option value="kimi-for-coding-highspeed" /></datalist><small>请求会原样使用此模型 ID。</small></label>
             </div>
-            <label><span>API Base URL</span><input type="url" value={endpoint} onChange={(event) => { setEndpoint(event.target.value); invalidateVerification(); }} placeholder="请输入提供商给你的 HTTPS Base URL" required /><small>地址完全由你填写，站点不预设服务商域名。{PROVIDERS[provider].endpointHint}；也可直接填完整 Endpoint。验证和分析时 Key 会发送到该地址，请仔细核对域名。</small></label>
+            <label><span>API Base URL</span><input type="url" value={endpoint} onChange={(event) => { setEndpoint(event.target.value); invalidateVerification(); }} placeholder="请输入提供商给你的 HTTPS Base URL" required /><small>{PROVIDERS[provider].endpointHint}。内置协议只允许对应官方域名；自定义网关请选“OpenAI 兼容协议”并通过本地环境变量显式放行。验证和分析时 Key 会发送到该地址。</small></label>
             <div className="form-row three advanced-controls">
               <label><span>推理参数</span><select value={reasoningEffort} onChange={(event) => { setReasoningEffort(event.target.value as ReasoningEffort); invalidateVerification(); }}>{REASONING_OPTIONS.map((option) => <option value={option.value} key={option.value}>{option.label}</option>)}</select></label>
-              <label><span>上下文预算</span><input type="number" min="8192" max="2000000" step="1024" value={contextTokens} onChange={(event) => { setContextTokens(event.target.value); invalidateVerification(); }} /><small>tokens；用于裁剪图注与复核材料，不能突破模型自身窗口。</small></label>
-              <label><span>最大输出</span><input type="number" min="2048" max="131072" step="1024" value={maxOutputTokens} onChange={(event) => { setMaxOutputTokens(event.target.value); invalidateVerification(); }} /><small>tokens；作为提供商的输出上限发送。</small></label>
+              <label><span>上下文预算</span><input type="number" min="32768" max="2000000" step="1024" value={contextTokens} onChange={(event) => { setContextTokens(event.target.value); invalidateVerification(); }} /><small>tokens；用于裁剪图注与复核材料，不能突破模型自身窗口。</small></label>
+              <label><span>最大输出</span><input type="number" min="2048" max="131072" step="1024" value={maxOutputTokens} onChange={(event) => { setMaxOutputTokens(event.target.value); invalidateVerification(); }} /><small>首轮实际最多使用 8,000 tokens，避免超长等待和截断。</small></label>
             </div>
             <p className="control-note">{provider === 'kimi' ? 'K3 的 minimal/low 会映射为 low，medium/high 映射为 high，xhigh/max 映射为 max。k3 最高 1,048,576 tokens 取决于会员档位；k3-256k 固定为 262,144。' : '思考强度会转换为各提供商的原生参数；若所选模型不支持该等级，连通性验证会返回明确错误。'}</p>
-            <label><span>API Key</span><div className="key-field"><input type={showKey ? 'text' : 'password'} autoComplete="new-password" spellCheck={false} value={apiKey} onChange={(event) => { setApiKey(event.target.value); invalidateVerification(); }} placeholder={`${PROVIDERS[provider].keyPrefix}••••••••••••••••`} required /><button type="button" onClick={() => setShowKey((value) => !value)}>{showKey ? '隐藏' : '显示'}</button></div><small>验证会发起一次最小模型请求，可能计入提供商额度。Key 仅在本浏览器持久化，服务端不保存。</small></label>
-            {message && <div className={`form-message ${message.type}`}>{message.text}</div>}
+            <label><span>API Key</span><div className="key-field"><input type={showKey ? 'text' : 'password'} autoComplete="new-password" spellCheck={false} value={apiKey} onChange={(event) => { setApiKey(event.target.value); invalidateVerification(); }} placeholder={`${PROVIDERS[provider].keyPrefix}••••••••••••••••`} required /><button type="button" onClick={() => setShowKey((value) => !value)}>{showKey ? '隐藏' : '显示'}</button></div><small>验证会识别一张随机小图并校验 JSON，可能计入少量额度。服务端不持久保存 Key。</small></label>
+            <label className="remember-key"><input type="checkbox" checked={rememberKey} onChange={(event) => setRememberKey(event.target.checked)} /><span><strong>关闭浏览器后仍记住此 Key</strong><small>会把密钥明文保存在此浏览器的 IndexedDB；仅建议个人受控设备使用。</small></span></label>
+            {message && <div className={`form-message ${message.type}`} role={message.type === 'error' ? 'alert' : 'status'} aria-live={message.type === 'success' ? 'polite' : undefined}>{message.text}</div>}
             <div className="credential-actions"><button className="test-connection" type="button" onClick={testConnection} disabled={testing || saving}>{testing ? <><i className="button-spinner" /> 正在测试…</> : '测试连接'}</button><button className="save-credential" type="submit" disabled={saving || testing}>{saving ? <><i className="button-spinner" /> 正在验证并保存…</> : editingId ? '验证并更新' : '验证并保存连接'}</button></div>
+            </fieldset>
           </form>
         </div>
       </section>
-    </div>
+    </dialog>
   );
 }
 
 function Intake({
   credentials,
+  credentialReady,
+  canUseCredentials,
   selectedCredential,
   onSelectCredential,
   onOpenSettings,
   onReport,
+  credentialEpoch,
 }: {
-  credentials: PublicCredential[];
+  credentials: ModelCredential[];
+  credentialReady: boolean;
+  canUseCredentials: () => boolean;
   selectedCredential: string;
-  onSelectCredential: (id: string) => void;
+  onSelectCredential: (id: string) => void | Promise<void>;
   onOpenSettings: () => void;
   onReport: (report: FigureReport, previewUrl: string, credentialId: string) => void;
+  credentialEpoch: number;
 }) {
   const [figure, setFigure] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState('');
@@ -402,11 +490,18 @@ function Intake({
   const [reviewIds, setReviewIds] = useState<string[]>([]);
   const [analyzing, setAnalyzing] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [phase, setPhase] = useState<AnalysisPhase>('queued');
+  const [phaseMessage, setPhaseMessage] = useState('');
   const [error, setError] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
+  const requestRef = useRef<AbortController | null>(null);
+  const generationRef = useRef(0);
+  const selectionGenerationRef = useRef(0);
 
   useEffect(() => {
     return () => {
+      selectionGenerationRef.current += 1;
+      requestRef.current?.abort();
       if (previewUrl) URL.revokeObjectURL(previewUrl);
     };
   }, [previewUrl]);
@@ -418,33 +513,56 @@ function Intake({
     return () => window.clearInterval(timer);
   }, [analyzing]);
 
-  const acceptFile = (file?: File) => {
-    setError('');
+  useEffect(() => {
+    if (!requestRef.current) return;
+    generationRef.current += 1;
+    requestRef.current.abort();
+    requestRef.current = null;
+    setAnalyzing(false);
+    setPhaseMessage('模型配置已更改，当前分析已安全取消。');
+  }, [credentialEpoch]);
+
+  const acceptFile = async (file?: File) => {
     if (!file) return;
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
-      setError('请上传 PNG、JPG 或 WebP 格式的 Figure 截图。');
-      return;
+    const generation = selectionGenerationRef.current + 1;
+    selectionGenerationRef.current = generation;
+    try {
+      await inspectFigure(file);
+      if (selectionGenerationRef.current !== generation) return;
+      setError('');
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      setFigure(file);
+      setPreviewUrl(URL.createObjectURL(file));
+    } catch (fileError) {
+      if (selectionGenerationRef.current !== generation) return;
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      setFigure(null);
+      setPreviewUrl('');
+      setError(fileError instanceof Error ? fileError.message : '无法读取这张图片。');
     }
-    if (file.size > 15 * 1024 * 1024) {
-      setError('图片超过 15 MB，请先导出更小的截图。');
-      return;
-    }
-    setFigure(file);
-    setPreviewUrl(URL.createObjectURL(file));
   };
 
-  const handleSelect = (event: ChangeEvent<HTMLInputElement>) => acceptFile(event.target.files?.[0]);
-  const handleDrop = (event: DragEvent<HTMLDivElement>) => { event.preventDefault(); acceptFile(event.dataTransfer.files?.[0]); };
+  const handleSelect = (event: ChangeEvent<HTMLInputElement>) => { void acceptFile(event.target.files?.[0]); event.target.value = ''; };
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => { event.preventDefault(); if (!analyzing) void acceptFile(event.dataTransfer.files?.[0]); };
+
+  const cancelAnalysis = () => {
+    requestRef.current?.abort();
+    setPhaseMessage('分析已取消，不会继续更新当前页面。');
+  };
 
   const analyze = async () => {
     if (!figure || !selectedCredential) return;
+    if (!canUseCredentials()) {
+      setError('正在安全核对模型配置，请稍候再发送分析请求。');
+      return;
+    }
     const validReviewIds = reviewIds.filter((id) => id !== selectedCredential && credentials.some((item) => item.id === id));
     const credentialIds = reviewMode
       ? [...new Set([selectedCredential, ...validReviewIds])].slice(0, 3)
       : [selectedCredential];
     const requestCredentials = credentialIds
       .map((id) => credentials.find((item) => item.id === id))
-      .filter((item): item is PublicCredential => Boolean(item));
+      .filter((item): item is ModelCredential => Boolean(item));
     if (reviewMode && requestCredentials.length < 2) {
       setError('多模型复核至少需要选择两个已保存的模型配置。');
       return;
@@ -455,24 +573,55 @@ function Intake({
     }
     setError('');
     setElapsedSeconds(0);
+    setPhase('preparing');
+    setPhaseMessage('正在检查并重编码图片，移除不可见元数据。');
     setAnalyzing(true);
+    const generation = generationRef.current + 1;
+    generationRef.current = generation;
+    requestRef.current?.abort();
+    const controller = new AbortController();
+    requestRef.current = controller;
+    const requestId = crypto.randomUUID();
     try {
-      const prepared = await prepareFigure(figure);
+      const prepared = await prepareFigure(figure, controller.signal);
+      if (controller.signal.aborted || generationRef.current !== generation) return;
+      if (!canUseCredentials()) throw new Error('模型配置正在重新核对，本次分析未发送。');
       const response = await fetch('/api/analyze', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Request-Id': requestId },
         body: JSON.stringify({
           credentials: requestCredentials,
           legend,
           image: prepared.dataUrl,
         }),
+        signal: controller.signal,
       });
-      const payload = await response.json() as { report?: FigureReport; error?: string };
-      if (!response.ok || !payload.report) throw new Error(payload.error || '模型没有返回分析报告。');
-      onReport(payload.report, prepared.dataUrl, requestCredentials[0].id);
-    } catch (analysisError) {
-      setError(analysisError instanceof Error ? analysisError.message : '解析失败，请稍后重试。');
+      let completedReport: FigureReport | undefined;
+      await consumeAnalysisStream(response, (event) => {
+        if (generationRef.current !== generation || controller.signal.aborted) return;
+        if (event.type === 'progress') {
+          setPhase(event.phase);
+          setPhaseMessage(event.message);
+        } else if (event.type === 'complete') {
+          completedReport = event.report;
+        }
+      }, controller.signal);
+      if (!completedReport) throw new Error('模型调用结束，但没有收到完整报告。');
+      if (generationRef.current !== generation || controller.signal.aborted) return;
       setAnalyzing(false);
+      onReport(completedReport, prepared.dataUrl, requestCredentials[0].id);
+    } catch (analysisError) {
+      if (controller.signal.aborted || (analysisError instanceof DOMException && analysisError.name === 'AbortError')) {
+        if (generationRef.current === generation) setPhaseMessage('分析已取消。');
+      } else if (generationRef.current === generation) {
+        const message = analysisError instanceof ApiRequestError && analysisError.problem.requestId
+          ? `${analysisError.message}（请求 ${analysisError.problem.requestId.slice(0, 8)}）`
+          : analysisError instanceof Error ? analysisError.message : '解析失败，请稍后重试。';
+        setError(message);
+      }
+    } finally {
+      if (requestRef.current === controller) requestRef.current = null;
+      if (generationRef.current === generation) setAnalyzing(false);
     }
   };
 
@@ -489,12 +638,12 @@ function Intake({
         <div className="eyebrow"><span>1</span> 参考图</div>
         <h1>拆解论文 Figure，整理复现步骤</h1>
         <p className="lede">上传参考图和 Figure legend，整理面板结构、数据需求、分析方法、绘图参数、代码框架和核查项。</p>
-        <div className={`dropzone ${previewUrl ? 'has-preview' : ''}`} onDrop={handleDrop} onDragOver={(event) => event.preventDefault()}>
-          <input ref={inputRef} type="file" accept="image/png,image/jpeg,image/webp" onChange={handleSelect} hidden />
+        <div className={`dropzone ${previewUrl ? 'has-preview' : ''}`} onDrop={handleDrop} onDragOver={(event) => event.preventDefault()} aria-busy={analyzing}>
+          <input ref={inputRef} type="file" accept="image/png,image/jpeg,image/webp" onChange={handleSelect} disabled={analyzing} hidden />
           {previewUrl ? (
             <>
               <img src={previewUrl} alt="已上传的 Figure 预览" />
-              <div className="file-strip"><span className="file-type">图</span><span><strong>{figure?.name}</strong><small>{figure ? `${(figure.size / 1024 / 1024).toFixed(2)} MB` : ''}</small></span><button type="button" onClick={() => inputRef.current?.click()}>更换</button></div>
+              <div className="file-strip"><span className="file-type">图</span><span><strong>{figure?.name}</strong><small>{figure ? `${(figure.size / 1024 / 1024).toFixed(2)} MB` : ''}</small></span><button type="button" disabled={analyzing} onClick={() => inputRef.current?.click()}>更换</button></div>
             </>
           ) : (
             <button className="dropzone-button" type="button" onClick={() => inputRef.current?.click()}><span className="upload-glyph">＋</span><strong>拖入 Figure 截图</strong><small>或点击选择文件</small><em>PNG、JPG、WEBP · 最大 15 MB</em></button>
@@ -502,29 +651,31 @@ function Intake({
         </div>
       </div>
 
-      <aside className="legend-column">
+      <aside className="legend-column" aria-busy={analyzing}>
         <div className="panel-heading"><div><span className="step-index">2</span><span>Figure legend</span></div><span className="recommended">建议填写</span></div>
         <label htmlFor="legend">粘贴完整 Figure legend</label>
         <p>完整图注有助于减少对面板含义、统计方法和样本信息的误判。</p>
-        <div className="textarea-wrap"><textarea id="legend" value={legend} onChange={(event) => setLegend(event.target.value)} placeholder={'Figure 3. Single-cell landscape of...\n\n(A) UMAP visualization of...\n(B) Violin plots showing...'} /><span>{legend.length.toLocaleString()} 字符</span></div>
+        <div className="textarea-wrap"><textarea id="legend" value={legend} disabled={analyzing} maxLength={200_000} onChange={(event) => setLegend(event.target.value)} placeholder={'Figure 3. Single-cell landscape of...\n\n(A) UMAP visualization of...\n(B) Violin plots showing...'} /><span>{legend.length.toLocaleString()} 字符</span></div>
 
         <div className="model-picker">
-          <div className="model-picker-heading"><span className="step-index">3</span><div><strong>选择模型</strong><small>配置保存在当前浏览器</small></div><button type="button" onClick={onOpenSettings}>设置</button></div>
-          <div className="analysis-mode-toggle"><button type="button" className={!reviewMode ? 'active' : ''} onClick={() => setReviewMode(false)}>单模型</button><button type="button" className={reviewMode ? 'active' : ''} onClick={() => setReviewMode(true)}>多模型复核</button></div>
+          <div className="model-picker-heading"><span className="step-index">3</span><div><strong>选择模型</strong><small>密钥默认仅当前会话保存</small></div><button type="button" disabled={analyzing} onClick={onOpenSettings}>设置</button></div>
+          <div className="analysis-mode-toggle"><button type="button" disabled={analyzing} aria-pressed={!reviewMode} className={!reviewMode ? 'active' : ''} onClick={() => setReviewMode(false)}>单模型</button><button type="button" disabled={analyzing} aria-pressed={reviewMode} className={reviewMode ? 'active' : ''} onClick={() => setReviewMode(true)}>多模型复核</button></div>
           {credentials.length ? (
-            <div className="select-wrap"><select value={selectedCredential} onChange={(event) => { const id = event.target.value; setReviewIds((current) => current.filter((item) => item !== id)); onSelectCredential(id); }}>{credentials.map((credential) => <option value={credential.id} key={credential.id}>{credential.label} · {credential.model}</option>)}</select><span>⌄</span></div>
+            <div className="select-wrap"><select value={selectedCredential} disabled={analyzing || !credentialReady} onChange={(event) => { const id = event.target.value; setReviewIds((current) => current.filter((item) => item !== id)); void onSelectCredential(id); }}>{credentials.map((credential) => <option value={credential.id} key={credential.id}>{credential.label} · {credential.model}</option>)}</select><span>⌄</span></div>
           ) : (
             <button className="empty-model-button" type="button" onClick={onOpenSettings}><b>＋</b><span><strong>添加第一个模型配置</strong><small>支持 OpenAI、Claude、Gemini、Kimi 与兼容端点</small></span></button>
           )}
           {selected && <div className="selected-model-meta"><span className={`provider-dot provider-${selected.provider}`} />{PROVIDERS[selected.provider].label}<b>{selected.keyHint}</b></div>}
-          {reviewMode && credentials.length > 1 && <div className="review-model-list"><p>再选择 1–2 个模型进行交叉核对：</p>{credentials.filter((item) => item.id !== selectedCredential).map((credential) => { const active = reviewIds.includes(credential.id); return <button type="button" className={active ? 'active' : ''} onClick={() => toggleReviewCredential(credential.id)} key={credential.id}><i>{active ? '✓' : '+'}</i><span><strong>{credential.label}</strong><small>{credential.model}</small></span></button>; })}<small>每个模型会分别分析一次，主模型再进行一次汇总。</small></div>}
+          {reviewMode && credentials.length > 1 && <div className="review-model-list"><p>再选择 1–2 个模型进行交叉核对：</p>{credentials.filter((item) => item.id !== selectedCredential).map((credential) => { const active = reviewIds.includes(credential.id); return <button type="button" disabled={analyzing} aria-pressed={active} className={active ? 'active' : ''} onClick={() => toggleReviewCredential(credential.id)} key={credential.id}><i>{active ? '✓' : '+'}</i><span><strong>{credential.label}</strong><small>{credential.model}</small></span></button>; })}<small>每个模型会分别分析；失败模型不会丢弃其他已完成结果。</small></div>}
         </div>
 
         <div className="evidence-key"><span><i className="dot visible" />截图可见</span><span><i className="dot explicit" />Legend 明示</span><span><i className="dot inferred" />模型推断</span><span><i className="dot pending" />待确认</span></div>
-        {error && <div className="analysis-error">{error}</div>}
-        <button className="analyze-button" type="button" disabled={!figure || !selectedCredential || analyzing} onClick={analyze}><span>{analyzing ? `请求已发送，等待响应 · ${elapsedLabel}` : reviewMode ? '开始多模型分析' : '生成分析报告'}</span>{analyzing && <i className="spinner" />}</button>
-        {analyzing && <div className="progress-track"><span /></div>}
-        <div className="privacy-copy"><p><strong>数据处理说明：</strong>Figure、legend 与所选 Key 仅用于本次模型调用，不写入站点数据库；请勿在共享设备保存密钥。</p></div>
+        {error && <div className="analysis-error" role="alert">{error}</div>}
+        <button className="analyze-button" type="button" disabled={!figure || !selectedCredential || analyzing || !credentialReady} onClick={analyze}><span>{analyzing ? `请求已发送，等待响应 · ${elapsedLabel}` : !credentialReady ? '正在核对模型配置' : reviewMode ? '开始多模型分析' : '生成分析报告'}</span>{analyzing && <i className="spinner" />}</button>
+        {analyzing && <button className="cancel-analysis" type="button" onClick={cancelAnalysis}>取消分析</button>}
+        {(analyzing || phaseMessage) && <div className="analysis-stage" role="status" aria-live="polite"><strong>{phase === 'synthesizing' ? '综合阶段' : phase === 'finalizing' ? '整理阶段' : phase === 'analyzing' ? '模型分析' : '准备阶段'}</strong><span>{phaseMessage}</span></div>}
+        {analyzing && <div className="progress-track" role="progressbar" aria-label="分析正在进行"><span /></div>}
+        <div className="privacy-copy"><p><strong>数据处理说明：</strong>Figure、legend 与所选 Key 会先发送到本机站点的 /api，再转发到已授权的模型端点；本站不持久保存这些内容。报告与处理后的图片会保存在本机浏览器中以便恢复。</p></div>
       </aside>
     </section>
   );
@@ -543,84 +694,153 @@ function PanelCard({ panel }: { panel: FigurePanel }) {
   );
 }
 
-function ReproductionReview({ referenceImage, credential }: { referenceImage: string; credential?: PublicCredential }) {
-  const [candidate, setCandidate] = useState<File | null>(null);
-  const [candidatePreview, setCandidatePreview] = useState('');
-  const [comparison, setComparison] = useState<ComparisonReport | null>(null);
+function ReproductionReview({
+  referenceImage,
+  credential,
+  credentialReady,
+  canUseCredentials,
+  value,
+  onChange,
+  credentialEpoch,
+}: {
+  referenceImage: string;
+  credential?: ModelCredential;
+  credentialReady: boolean;
+  canUseCredentials: () => boolean;
+  value: ComparisonWorkspace;
+  onChange: (value: ComparisonWorkspace) => void;
+  credentialEpoch: number;
+}) {
+  const [preparing, setPreparing] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [phaseMessage, setPhaseMessage] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
+  const requestRef = useRef<AbortController | null>(null);
+  const generationRef = useRef(0);
 
   useEffect(() => {
     return () => {
-      if (candidatePreview) URL.revokeObjectURL(candidatePreview);
+      generationRef.current += 1;
+      requestRef.current?.abort();
     };
-  }, [candidatePreview]);
+  }, []);
 
-  const chooseCandidate = (file?: File) => {
-    setError('');
-    setComparison(null);
+  useEffect(() => {
+    if (!requestRef.current) return;
+    generationRef.current += 1;
+    requestRef.current.abort();
+    requestRef.current = null;
+    setPreparing(false);
+    setLoading(false);
+    setPhaseMessage('模型配置已更改，当前图像对照已安全取消。');
+  }, [credentialEpoch]);
+
+  const chooseCandidate = async (file?: File) => {
     if (!file) return;
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 15 * 1024 * 1024) {
-      setError('请上传不超过 15 MB 的 PNG、JPG 或 WebP 复现图。');
-      return;
+    requestRef.current?.abort();
+    const controller = new AbortController();
+    requestRef.current = controller;
+    const generation = generationRef.current + 1;
+    generationRef.current = generation;
+    setPreparing(true);
+    setError('');
+    setPhaseMessage('');
+    try {
+      const prepared = await prepareFigure(file, controller.signal);
+      if (controller.signal.aborted || generationRef.current !== generation) return;
+      onChange({ candidateImage: prepared.dataUrl, candidateName: file.name, comparison: null });
+      setPhaseMessage('复现图已安全重编码，可以开始对照。');
+    } catch (fileError) {
+      if (!controller.signal.aborted && generationRef.current === generation) {
+        setPhaseMessage('');
+        setError(fileError instanceof Error ? fileError.message : '无法处理这张复现图。');
+      }
+    } finally {
+      if (requestRef.current === controller) requestRef.current = null;
+      if (generationRef.current === generation) setPreparing(false);
     }
-    setCandidate(file);
-    setCandidatePreview(URL.createObjectURL(file));
   };
 
   const compare = async () => {
-    if (!candidate || !credential || !referenceImage) return;
+    if (!value.candidateImage || !credential || !referenceImage) return;
+    if (!canUseCredentials()) {
+      setError('正在安全核对模型配置，请稍候再发送图像对照请求。');
+      return;
+    }
+    requestRef.current?.abort();
+    const controller = new AbortController();
+    requestRef.current = controller;
+    const generation = generationRef.current + 1;
+    generationRef.current = generation;
     setLoading(true);
     setError('');
+    setPhaseMessage('正在发送两张已处理图片。');
     try {
-      const prepared = await prepareFigure(candidate);
       const response = await fetch('/api/analyze', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Request-Id': crypto.randomUUID() },
         body: JSON.stringify({
           task: 'compare',
           credentials: [credential],
           image: referenceImage,
-          candidateImage: prepared.dataUrl,
+          candidateImage: value.candidateImage,
         }),
+        signal: controller.signal,
       });
-      const payload = await response.json() as { comparison?: ComparisonReport; error?: string };
-      if (!response.ok || !payload.comparison) throw new Error(payload.error || '没有获得可用的图像对照结果。');
-      setComparison(payload.comparison);
+      let completed: ComparisonWorkspace['comparison'] | undefined;
+      await consumeAnalysisStream(response, (event) => {
+        if (controller.signal.aborted || generationRef.current !== generation) return;
+        if (event.type === 'progress') setPhaseMessage(event.message);
+        if (event.type === 'complete' && event.comparison) completed = event.comparison;
+      }, controller.signal);
+      if (!completed) throw new Error('没有获得完整的图像对照结果。');
+      if (!controller.signal.aborted && generationRef.current === generation) onChange({ ...value, comparison: completed });
     } catch (compareError) {
-      setError(compareError instanceof Error ? compareError.message : '图像对照失败，请稍后重试。');
+      if (controller.signal.aborted) setPhaseMessage('图像对照已取消。');
+      else setError(compareError instanceof Error ? compareError.message : '图像对照失败，请稍后重试。');
     } finally {
-      setLoading(false);
+      if (requestRef.current === controller) requestRef.current = null;
+      if (generationRef.current === generation) setLoading(false);
     }
   };
 
+  const cancel = () => requestRef.current?.abort();
+
   return (
-    <div className="reproduction-review">
+    <div className="reproduction-review" aria-busy={loading || preparing}>
       <section className="compare-intro"><div className="section-kicker">图像对照</div><h2>上传复现图，与参考图逐项对照</h2><p>将比较两张图的布局、比例、视觉编码、坐标轴、字体、图例和统计标注，并整理需要修改的项目。</p></section>
       <div className="compare-images">
         <article><header><span>参考图</span><strong>原始 Figure</strong></header><img src={referenceImage} alt="参考 Figure" /></article>
-        <article className={!candidatePreview ? 'empty' : ''}><header><span>复现图</span><strong>当前版本</strong></header>{candidatePreview ? <img src={candidatePreview} alt="待比对的复现 Figure" /> : <button type="button" onClick={() => inputRef.current?.click()}><b>＋</b><span>上传复现图</span><small>PNG、JPG、WEBP</small></button>}<input ref={inputRef} type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={(event) => chooseCandidate(event.target.files?.[0])} />{candidatePreview && <button className="replace-candidate" type="button" onClick={() => inputRef.current?.click()}>更换图片</button>}</article>
+        <article className={!value.candidateImage ? 'empty' : ''}><header><span>复现图</span><strong>{value.candidateName || '当前版本'}</strong></header>{value.candidateImage ? <img src={value.candidateImage} alt="待比对的复现 Figure" /> : <button type="button" disabled={preparing || loading} onClick={() => inputRef.current?.click()}><b>＋</b><span>{preparing ? '正在处理图片…' : '上传复现图'}</span><small>PNG、JPG、WEBP</small></button>}<input ref={inputRef} type="file" accept="image/png,image/jpeg,image/webp" disabled={preparing || loading} hidden onChange={(event) => { void chooseCandidate(event.target.files?.[0]); event.target.value = ''; }} />{value.candidateImage && <button className="replace-candidate" type="button" disabled={preparing || loading} onClick={() => inputRef.current?.click()}>更换图片</button>}</article>
       </div>
-      {error && <div className="analysis-error">{error}</div>}
-      {!credential && <div className="analysis-error">生成本报告时使用的模型配置已被删除。请返回首页选择模型并重新分析后，再进行图像对照。</div>}
-      <button className="compare-button" type="button" disabled={!candidate || loading || !credential} onClick={compare}>{loading ? <><i className="spinner" /> 正在比较两张图片…</> : '开始对照'}</button>
+      {error && <div className="analysis-error" role="alert">{error}</div>}
+      {!credential && <div className="analysis-error" role="alert">生成本报告时使用的模型配置已删除或会话密钥已过期。请返回首页重新添加后再分析。</div>}
+      {phaseMessage && <div className="analysis-stage" role="status" aria-live="polite"><span>{phaseMessage}</span></div>}
+      <div className="compare-actions"><button className="compare-button" type="button" disabled={!value.candidateImage || loading || preparing || !credential || !credentialReady} onClick={compare}>{loading ? <><i className="spinner" /> 正在比较两张图片…</> : !credentialReady ? '正在核对模型配置' : '开始对照'}</button>{loading && <button className="cancel-analysis" type="button" onClick={cancel}>取消对照</button>}</div>
 
-      {comparison && <div className="comparison-results">
-        <section className="score-hero"><div className="score-ring"><strong>{comparison.overall_score}</strong><span>/ 100</span></div><div><span>模型估计分</span><h2>视觉差异概览</h2><p>{comparison.summary} 该分数仅用于排列修改优先级，不是客观测量结果。</p></div></section>
-        <section className="report-section"><div className="section-kicker">分项结果</div><h2>逐项对照</h2><div className="dimension-table">{comparison.dimensions.map((dimension) => <div key={dimension.name}><div className="dimension-score"><strong>{dimension.score}</strong><span>{dimension.name}</span><i><b style={{ width: `${dimension.score}%` }} /></i></div><div><span>参考图</span><p>{dimension.reference}</p></div><div><span>当前复现图</span><p>{dimension.candidate}</p></div><div className="dimension-fix"><span>{dimension.priority}优先级 · 修改建议</span><p>{dimension.fix}</p></div></div>)}</div></section>
-        <div className="content-grid two-column"><section className="report-section"><div className="section-kicker">优先处理</div><h2>优先修正项</h2><BulletList items={comparison.blocking_issues} tone="caution" /></section><section className="report-section"><div className="section-kicker">修改顺序</div><h2>下一轮修改顺序</h2><ol className="numbered-list">{comparison.next_iteration.map((item, index) => <li key={item}><span>{String(index + 1).padStart(2, '0')}</span><p>{item}</p></li>)}</ol></section></div>
-        <section className="comparison-limit"><strong>结果说明</strong><p>{comparison.limitations.join('；')}</p></section>
+      {value.comparison && <div className="comparison-results">
+        <section className="score-hero"><div className="score-ring"><strong>{value.comparison.overall_score}</strong><span>/ 100</span></div><div><span>模型估计分</span><h2>视觉差异概览</h2><p>{value.comparison.summary} 该分数仅用于排列修改优先级，不是客观测量结果。</p></div></section>
+        <section className="report-section"><div className="section-kicker">分项结果</div><h2>逐项对照</h2><div className="dimension-table">{value.comparison.dimensions.map((dimension) => <div key={dimension.name}><div className="dimension-score"><strong>{dimension.score}</strong><span>{dimension.name}</span><i><b style={{ width: `${dimension.score}%` }} /></i></div><div><span>参考图</span><p>{dimension.reference}</p></div><div><span>当前复现图</span><p>{dimension.candidate}</p></div><div className="dimension-fix"><span>{dimension.priority}优先级 · 修改建议</span><p>{dimension.fix}</p></div></div>)}</div></section>
+        <div className="content-grid two-column"><section className="report-section"><div className="section-kicker">优先处理</div><h2>优先修正项</h2><BulletList items={value.comparison.blocking_issues} tone="caution" /></section><section className="report-section"><div className="section-kicker">修改顺序</div><h2>下一轮修改顺序</h2><ol className="numbered-list">{value.comparison.next_iteration.map((item, index) => <li key={item}><span>{String(index + 1).padStart(2, '0')}</span><p>{item}</p></li>)}</ol></section></div>
+        <section className="comparison-limit"><strong>结果说明</strong><p>{value.comparison.limitations.join('；')}</p></section>
       </div>}
     </div>
   );
 }
 
-function ReportWorkspace({ report, previewUrl, credential, onNew, onSettings }: { report: FigureReport; previewUrl: string; credential?: PublicCredential; onNew: () => void; onSettings: () => void }) {
-  const [tab, setTab] = useState<ReportTab>('overview');
+function ReportWorkspace({ workspace, credential, credentialReady, canUseCredentials, credentialEpoch, onWorkspaceChange, onNew, onSettings }: { workspace: WorkspaceRecord; credential?: ModelCredential; credentialReady: boolean; canUseCredentials: () => boolean; credentialEpoch: number; onWorkspaceChange: (patch: Partial<WorkspaceRecord>) => void; onNew: () => void; onSettings: () => void }) {
+  const { report, referenceImage: previewUrl, activeTab: tab } = workspace;
   const [codeLanguage, setCodeLanguage] = useState<'python' | 'r'>('python');
   const [copyState, setCopyState] = useState('复制完整分析');
   const [promptCopyState, setPromptCopyState] = useState('复制文本');
+  const [codeCopyState, setCodeCopyState] = useState('复制代码');
+
+  const updateWorkspace = (patch: Partial<WorkspaceRecord>) => {
+    onWorkspaceChange({ ...patch, updatedAt: new Date().toISOString() });
+  };
+
+  const setTab = (next: ReportTab) => updateWorkspace({ activeTab: next });
 
   const copyReport = async () => {
     try {
@@ -641,7 +861,7 @@ function ReportWorkspace({ report, previewUrl, credential, onNew, onSettings }: 
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
   };
 
   const copyRecommendedPrompt = async () => {
@@ -680,18 +900,43 @@ function ReportWorkspace({ report, previewUrl, credential, onNew, onSettings }: 
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+  };
+
+  const copyCode = async () => {
+    try {
+      await navigator.clipboard.writeText(codeLanguage === 'python' ? report.reproduction.python_code : report.reproduction.r_code);
+      setCodeCopyState('已复制');
+    } catch {
+      setCodeCopyState('复制失败');
+    }
+    window.setTimeout(() => setCodeCopyState('复制代码'), 1_600);
+  };
+
+  const handleTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
+    let nextIndex = index;
+    if (event.key === 'ArrowRight') nextIndex = (index + 1) % REPORT_TABS.length;
+    else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + REPORT_TABS.length) % REPORT_TABS.length;
+    else if (event.key === 'Home') nextIndex = 0;
+    else if (event.key === 'End') nextIndex = REPORT_TABS.length - 1;
+    else return;
+    event.preventDefault();
+    const next = REPORT_TABS[nextIndex];
+    setTab(next.id);
+    const button = event.currentTarget.parentElement?.querySelector<HTMLButtonElement>(`#report-tab-${next.id}`);
+    button?.focus();
+    button?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   };
 
   return (
     <main className="report-shell">
-      <Topbar onSettings={onSettings} compact />
+      <Topbar onSettings={onSettings} onHome={onNew} compact />
       <header className="report-hero">
         <div className="report-title-block"><div className="eyebrow">报告已生成</div><h1>{report.overview.title}</h1><p>{report.overview.summary}</p></div>
         <div className="report-actions"><button type="button" onClick={copyReport}>{copyState}</button><button type="button" onClick={download}>导出 Markdown</button><button className="primary" type="button" onClick={onNew}>分析另一张图</button></div>
       </header>
 
-      <nav className="report-tabs" aria-label="分析报告章节">{REPORT_TABS.map((item) => <button type="button" className={tab === item.id ? 'active' : ''} onClick={() => setTab(item.id)} key={item.id}>{item.label}</button>)}</nav>
+      <nav className="report-tabs" role="tablist" aria-label="分析报告章节">{REPORT_TABS.map((item, index) => <button id={`report-tab-${item.id}`} role="tab" aria-selected={tab === item.id} aria-controls={`report-panel-${item.id}`} tabIndex={tab === item.id ? 0 : -1} type="button" className={tab === item.id ? 'active' : ''} onClick={() => setTab(item.id)} onKeyDown={(event) => handleTabKeyDown(event, index)} key={item.id}>{item.label}</button>)}</nav>
 
       <div className="report-layout">
         <aside className="report-sidebar">
@@ -704,8 +949,9 @@ function ReportWorkspace({ report, previewUrl, credential, onNew, onSettings }: 
           <div className="source-legend"><span>证据标签</span><SourceChip value="截图可见" /><SourceChip value="Legend 明示" /><SourceChip value="模型推断" /><SourceChip value="待确认" /></div>
         </aside>
 
-        <div className="report-content">
+        <div className="report-content" id={`report-panel-${tab}`} role="tabpanel" aria-labelledby={`report-tab-${tab}`} tabIndex={0}>
           {report.review && <section className="review-summary"><div><span>多模型复核</span><h2>{report.review.models.length} 个模型的结果摘要</h2><p>{report.review.synthesis_note}</p></div><div className="review-model-pills">{report.review.models.map((model) => <span key={`${model.provider}-${model.model}`}><i className={`provider-dot provider-${model.provider}`} />{model.model}<ConfidenceBadge value={model.confidence} /></span>)}</div></section>}
+          {report.review?.warnings?.length ? <section className="review-warnings" role="status"><strong>复核提示</strong><BulletList items={report.review.warnings} tone="caution" /></section> : null}
           {tab === 'overview' && (
             <>
               <section className="core-message"><span>图示主要结论</span><p>{report.overview.core_message}</p><ConfidenceBadge value={report.overview.overall_confidence} /></section>
@@ -733,8 +979,8 @@ function ReportWorkspace({ report, previewUrl, credential, onNew, onSettings }: 
               <section className="prompt-entry-card"><div><span>复现 Prompt</span><h2>已整理可复制的复现任务说明</h2><p>发送前请补齐占位字段，并核对真实数据与统计单位。</p></div><button type="button" onClick={() => setTab('prompt')}>查看 Prompt</button></section>
               <section className="report-section"><div className="section-kicker">复现流程</div><div className="section-title-row"><h2>复现步骤</h2><div className="tag-cloud">{report.reproduction.toolchain.map((tool) => <span key={tool}>{tool}</span>)}</div></div><div className="workflow-list">{report.reproduction.workflow_steps.map((step, index) => <div key={`${step.title}-${index}`}><span>{String(index + 1).padStart(2, '0')}</span><div><h3>{step.title}</h3><p>{step.detail}</p><small>输出：{step.output}</small></div></div>)}</div></section>
               <section className="report-section"><div className="section-kicker">参数建议</div><h2>关键参数与合理范围</h2><div className="parameter-table"><div className="parameter-head"><span>参数</span><span>推荐值 / 范围</span><span>对图形的影响</span><span>依据</span></div>{report.reproduction.parameters.map((parameter, index) => <div className="parameter-row" key={`${parameter.name}-${index}`}><strong>{parameter.name}</strong><span><b>{parameter.recommended}</b><small>{parameter.range}</small></span><p>{parameter.impact}</p><span><SourceChip value={parameter.source} /><ConfidenceBadge value={parameter.confidence} /></span></div>)}</div></section>
-              <section className="report-section code-section"><div className="code-header"><div><div className="section-kicker">代码框架</div><h2>Python / R 代码框架</h2></div><div><button className={codeLanguage === 'python' ? 'active' : ''} type="button" onClick={() => setCodeLanguage('python')}>Python</button><button className={codeLanguage === 'r' ? 'active' : ''} type="button" onClick={() => setCodeLanguage('r')}>R</button><button type="button" onClick={() => navigator.clipboard.writeText(codeLanguage === 'python' ? report.reproduction.python_code : report.reproduction.r_code)}>复制代码</button></div></div><pre><code>{codeLanguage === 'python' ? report.reproduction.python_code : report.reproduction.r_code}</code></pre><p className="export-spec"><strong>导出规格</strong>{report.reproduction.export_spec}</p></section>
-              <section className="report-section"><div className="section-kicker">准备清单</div><h2>最小复现清单</h2><div className="checklist">{report.minimum_checklist.map((item) => <label key={item}><input type="checkbox" /><span>{item}</span></label>)}</div></section>
+              <section className="report-section code-section"><div className="code-header"><div><div className="section-kicker">代码框架</div><h2>Python / R 代码框架</h2></div><div><button className={codeLanguage === 'python' ? 'active' : ''} type="button" onClick={() => setCodeLanguage('python')}>Python</button><button className={codeLanguage === 'r' ? 'active' : ''} type="button" onClick={() => setCodeLanguage('r')}>R</button><button type="button" onClick={copyCode} aria-live="polite">{codeCopyState}</button></div></div><pre><code>{codeLanguage === 'python' ? report.reproduction.python_code : report.reproduction.r_code}</code></pre><p className="export-spec"><strong>导出规格</strong>{report.reproduction.export_spec}</p></section>
+              <section className="report-section"><div className="section-kicker">准备清单</div><h2>最小复现清单</h2><div className="checklist">{report.minimum_checklist.map((item) => <label key={item}><input type="checkbox" checked={workspace.checkedItems.includes(item)} onChange={(event) => updateWorkspace({ checkedItems: event.target.checked ? [...new Set([...workspace.checkedItems, item])] : workspace.checkedItems.filter((entry) => entry !== item) })} /><span>{item}</span></label>)}</div></section>
             </>
           )}
 
@@ -760,7 +1006,7 @@ function ReportWorkspace({ report, previewUrl, credential, onNew, onSettings }: 
             </>
           )}
 
-          {tab === 'compare' && <ReproductionReview referenceImage={previewUrl} credential={credential} />}
+          {tab === 'compare' && <ReproductionReview key={workspace.updatedAt} referenceImage={previewUrl} credential={credential} credentialReady={credentialReady} canUseCredentials={canUseCredentials} credentialEpoch={credentialEpoch} value={workspace.comparison} onChange={(comparison) => updateWorkspace({ comparison })} />}
         </div>
       </div>
     </main>
@@ -768,54 +1014,400 @@ function ReportWorkspace({ report, previewUrl, credential, onNew, onSettings }: 
 }
 
 export default function Home() {
-  const [credentials, setCredentials] = useState<PublicCredential[]>([]);
+  const [credentials, setCredentials] = useState<ModelCredential[]>([]);
   const [selectedCredential, setSelectedCredential] = useState('');
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [report, setReport] = useState<FigureReport | null>(null);
-  const [reportPreview, setReportPreview] = useState('');
-  const [reportCredentialId, setReportCredentialId] = useState('');
+  const [workspace, setWorkspace] = useState<WorkspaceRecord | null>(null);
   const [loadError, setLoadError] = useState('');
+  const [credentialEpoch, setCredentialEpoch] = useState(0);
+  const [credentialHydrated, setCredentialHydrated] = useState(false);
+  const [workspaceConflict, setWorkspaceConflict] = useState<WorkspaceConflictState | null>(null);
+  const [workspaceConflictBusy, setWorkspaceConflictBusy] = useState(false);
+  const credentialsRef = useRef<ModelCredential[]>([]);
+  const selectedCredentialRef = useRef('');
+  const vaultRevisionRef = useRef(0);
+  const credentialHydratedRef = useRef(false);
+  const credentialLoadGenerationRef = useRef(0);
+  const pendingCredentialSelectionRef = useRef<string | null>(null);
+  const credentialSelectionDrainActiveRef = useRef(false);
+  const workspaceRef = useRef<WorkspaceRecord | null>(null);
+  const workspaceRevisionRef = useRef(0);
+  const workspaceMutationRef = useRef(0);
+  const workspaceHydratedRef = useRef(false);
+  const pendingWorkspaceWriteRef = useRef<PendingWorkspaceWrite | null>(null);
+  const workspaceDrainActiveRef = useRef(false);
+  const workspaceConflictRecoveryRef = useRef(false);
+  const workspaceConflictRef = useRef<WorkspaceConflictState | null>(null);
+  const workspaceConflictBusyRef = useRef(false);
+  const workspaceConflictGenerationRef = useRef(0);
+  const settingsTriggerRef = useRef<HTMLElement | null>(null);
 
-  const updateCredentials = useCallback((next: PublicCredential[]) => {
-    try {
-      const usable = next.filter((item) => Boolean(item.endpoint));
-      const nextSelection = usable.some((item) => item.id === selectedCredential) ? selectedCredential : usable[0]?.id || '';
-      window.localStorage.setItem(MODEL_VAULT_STORAGE_KEY, JSON.stringify(next));
-      window.localStorage.setItem(MODEL_SELECTION_STORAGE_KEY, nextSelection);
-      setCredentials(next);
-      setSelectedCredential(nextSelection);
-      setLoadError('');
-      return true;
-    } catch {
-      setLoadError('浏览器拒绝保存模型配置。请检查隐私设置或本机存储空间。');
+  const canUseCredentials = useCallback(() => credentialHydratedRef.current, []);
+
+  const openSettings = useCallback(() => {
+    if (!credentialHydratedRef.current) {
+      setLoadError('本机模型配置尚未安全读取；编辑与保存将保持锁定，但你仍可在设置中显式执行“清除所有密钥”来恢复。');
+    }
+    settingsTriggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setSettingsOpen(true);
+  }, []);
+
+  const closeSettings = useCallback(() => {
+    setSettingsOpen(false);
+    window.requestAnimationFrame(() => settingsTriggerRef.current?.focus());
+  }, []);
+
+  const persistCredentials = useCallback(async (next: ModelCredential[], requestedSelection?: string) => {
+    if (!credentialHydratedRef.current) {
+      setLoadError('本机模型配置尚未读取完成，本次更改未保存。');
       return false;
     }
-  }, [selectedCredential]);
-
-  const selectCredential = useCallback((id: string) => {
-    setSelectedCredential(id);
+    const generation = ++credentialLoadGenerationRef.current;
     try {
-      window.localStorage.setItem(MODEL_SELECTION_STORAGE_KEY, id);
-    } catch {
-      setLoadError('模型已切换，但浏览器无法记住本次选择。');
+      const usable = next.filter((item) => Boolean(item.endpoint));
+      const preferred = requestedSelection ?? selectedCredentialRef.current;
+      const nextSelection = usable.some((item) => item.id === preferred) ? preferred : usable[0]?.id || '';
+      const version = await saveCredentialVault(next, nextSelection, vaultRevisionRef.current);
+      if (!shouldApplyCredentialSnapshot(generation, credentialLoadGenerationRef.current, version.revision, vaultRevisionRef.current)) return false;
+      vaultRevisionRef.current = version.revision;
+      credentialsRef.current = next;
+      selectedCredentialRef.current = nextSelection;
+      setCredentials(next);
+      setSelectedCredential(nextSelection);
+      setCredentialEpoch((current) => current + 1);
+      setLoadError('');
+      return true;
+    } catch (error) {
+      if (generation !== credentialLoadGenerationRef.current) return false;
+      if (error instanceof CredentialVaultConflictError) {
+        credentialHydratedRef.current = false;
+        setCredentialHydrated(false);
+        setCredentialEpoch((current) => current + 1);
+        const recoveryGeneration = ++credentialLoadGenerationRef.current;
+        try {
+          const restored = await loadCredentialVault();
+          if (!shouldApplyCredentialSnapshot(recoveryGeneration, credentialLoadGenerationRef.current, restored.revision, vaultRevisionRef.current)) return false;
+          vaultRevisionRef.current = restored.revision;
+          credentialHydratedRef.current = true;
+          setCredentialHydrated(true);
+          credentialsRef.current = restored.credentials;
+          selectedCredentialRef.current = restored.selectedId;
+          setCredentials(restored.credentials);
+          setSelectedCredential(restored.selectedId);
+        } catch {
+          if (recoveryGeneration !== credentialLoadGenerationRef.current) return false;
+          credentialHydratedRef.current = false;
+          setCredentialHydrated(false);
+          credentialsRef.current = [];
+          selectedCredentialRef.current = '';
+          setCredentials([]);
+          setSelectedCredential('');
+          setSettingsOpen(false);
+        }
+      }
+      if (generation !== credentialLoadGenerationRef.current && !(error instanceof CredentialVaultConflictError)) return false;
+      setLoadError(error instanceof CredentialVaultConflictError
+        ? error.message
+        : error instanceof CredentialVaultCapacityError
+          ? error.message
+        : '浏览器拒绝保存模型配置。请检查隐私设置或本机存储空间。');
+      return false;
     }
   }, []);
 
+  const commitCredential = useCallback(async (credential: ModelCredential, expectedUpdatedAt?: string): Promise<CommitResult> => {
+    const decision = commitCredentialVersioned(credentialsRef.current, credential, expectedUpdatedAt);
+    if (!decision.ok) return decision;
+    return await persistCredentials(decision.next, credential.id) ? { ok: true } : { ok: false, reason: 'storage' };
+  }, [persistCredentials]);
+
+  const removeCredential = useCallback(async (id: string) => {
+    const current = credentialsRef.current;
+    const next = current.filter((item) => item.id !== id);
+    if (next.length === current.length) return true;
+    return persistCredentials(next);
+  }, [persistCredentials]);
+
+  const clearCredentials = useCallback(async () => {
+    const generation = ++credentialLoadGenerationRef.current;
+    setCredentialEpoch((current) => current + 1);
+    try {
+      const version = await clearCredentialVault(credentialHydratedRef.current ? vaultRevisionRef.current : undefined);
+      if (!shouldApplyCredentialSnapshot(generation, credentialLoadGenerationRef.current, version.revision, vaultRevisionRef.current)) return;
+      vaultRevisionRef.current = version.revision;
+      credentialHydratedRef.current = true;
+      setCredentialHydrated(true);
+      credentialsRef.current = [];
+      selectedCredentialRef.current = '';
+      setCredentials([]);
+      setSelectedCredential('');
+      setLoadError('所有模型配置与密钥均已从会话存储和长期存储中清除。');
+    } catch (error) {
+      if (generation !== credentialLoadGenerationRef.current) return;
+      if (error instanceof CredentialVaultPartialClearError) {
+        vaultRevisionRef.current = Math.max(vaultRevisionRef.current, error.revision);
+        credentialHydratedRef.current = false;
+        setCredentialHydrated(false);
+        purgeSessionCredentialVault();
+        credentialsRef.current = [];
+        selectedCredentialRef.current = '';
+        setCredentials([]);
+        setSelectedCredential('');
+        closeSettings();
+      } else if (error instanceof CredentialVaultConflictError) {
+        credentialHydratedRef.current = false;
+        setCredentialHydrated(false);
+        const recoveryGeneration = ++credentialLoadGenerationRef.current;
+        try {
+          const restored = await loadCredentialVault();
+          if (!shouldApplyCredentialSnapshot(recoveryGeneration, credentialLoadGenerationRef.current, restored.revision, vaultRevisionRef.current)) return;
+          vaultRevisionRef.current = restored.revision;
+          credentialHydratedRef.current = true;
+          setCredentialHydrated(true);
+          credentialsRef.current = restored.credentials;
+          selectedCredentialRef.current = restored.selectedId;
+          setCredentials(restored.credentials);
+          setSelectedCredential(restored.selectedId);
+        } catch {
+          if (recoveryGeneration !== credentialLoadGenerationRef.current) return;
+          credentialHydratedRef.current = false;
+          setCredentialHydrated(false);
+          credentialsRef.current = [];
+          selectedCredentialRef.current = '';
+          setCredentials([]);
+          setSelectedCredential('');
+          setSettingsOpen(false);
+        }
+      }
+      setLoadError(error instanceof CredentialVaultPartialClearError
+        ? `${error.message} 本页与新版存储已失效；请恢复站点存储权限后再次点击“清除所有密钥”。`
+        : error instanceof CredentialVaultConflictError ? `${error.message} 已同步权威版本。` : '浏览器拒绝清除模型配置，请检查隐私设置。');
+    }
+  }, [closeSettings]);
+
+  const selectCredential = useCallback((id: string) => {
+    pendingCredentialSelectionRef.current = id;
+    if (credentialSelectionDrainActiveRef.current) return;
+    credentialSelectionDrainActiveRef.current = true;
+    const drainCredentialSelections = async () => {
+      try {
+        while (pendingCredentialSelectionRef.current !== null) {
+          const requested = pendingCredentialSelectionRef.current;
+          pendingCredentialSelectionRef.current = null;
+          if (requested === selectedCredentialRef.current) continue;
+          if (!credentialsRef.current.some((credential) => credential.id === requested)) {
+            setLoadError('所选模型配置已不存在，当前选择未更改。');
+            continue;
+          }
+          if (!await persistCredentials(credentialsRef.current, requested)) {
+            setLoadError('模型选择未更改，因为浏览器无法安全保存本次选择。');
+          }
+        }
+      } finally {
+        credentialSelectionDrainActiveRef.current = false;
+        if (pendingCredentialSelectionRef.current !== null) {
+          credentialSelectionDrainActiveRef.current = true;
+          void drainCredentialSelections();
+        }
+      }
+    };
+    void drainCredentialSelections();
+  }, [persistCredentials]);
+
+  const presentWorkspaceConflict = useCallback((pending: PendingWorkspaceWrite, authoritative: Awaited<ReturnType<typeof loadWorkspace>>) => {
+    const conflict: WorkspaceConflictState = {
+      localRecord: pending.record,
+      authoritativeRecord: authoritative.record,
+      authoritativeRevision: authoritative.revision,
+      failureMessage: pending.failureMessage,
+    };
+    workspaceConflictRecoveryRef.current = false;
+    workspaceConflictGenerationRef.current += 1;
+    workspaceConflictRef.current = conflict;
+    pendingWorkspaceWriteRef.current = null;
+    workspaceHydratedRef.current = false;
+    setWorkspaceConflict(conflict);
+    setLoadError('检测到本页与另一标签页同时修改工作区。两份内容都已保留，请选择要采用的版本。');
+  }, []);
+
+  const startWorkspaceStoragePump = useCallback(() => {
+    if (workspaceConflictRef.current || workspaceDrainActiveRef.current) return;
+    workspaceDrainActiveRef.current = true;
+    const loadMutation = workspaceMutationRef.current;
+    const pumpWorkspaceStorage = async () => {
+      let retryBlocked = false;
+      try {
+        if (!workspaceHydratedRef.current) {
+          let restored: Awaited<ReturnType<typeof loadWorkspace>>;
+          let recovered = false;
+          try {
+            restored = await loadWorkspace();
+          } catch {
+            await resetCorruptWorkspace();
+            restored = await loadWorkspace();
+            recovered = true;
+          }
+          workspaceRevisionRef.current = restored.revision;
+          workspaceHydratedRef.current = true;
+          const queued = pendingWorkspaceWriteRef.current;
+          const staleQueuedBase = queued !== null && (queued.baseRevision === null
+            ? restored.revision !== 0 || restored.record !== null
+            : queued.baseRevision !== restored.revision);
+          if (workspaceConflictRecoveryRef.current || staleQueuedBase) {
+            if (queued) presentWorkspaceConflict(queued, restored);
+            else {
+              workspaceConflictRecoveryRef.current = false;
+              workspaceMutationRef.current += 1;
+              workspaceRef.current = restored.record;
+              setWorkspace(restored.record);
+            }
+          } else {
+            if (queued?.baseRevision === null) queued.baseRevision = restored.revision;
+            if (!queued && workspaceMutationRef.current === loadMutation) {
+              workspaceMutationRef.current += 1;
+              workspaceRef.current = restored.record;
+              setWorkspace(restored.record);
+              if (restored.record) setLoadError(recovered ? '检测到另一标签页已修复工作区，当前页面已恢复其最新版本。' : '已恢复上次保存在本机浏览器中的分析报告。');
+              else if (recovered) setLoadError('上次报告已损坏并从本机工作区隔离，已继续使用新的工作区。');
+            }
+          }
+        }
+        while (pendingWorkspaceWriteRef.current) {
+          const pending = pendingWorkspaceWriteRef.current;
+          pendingWorkspaceWriteRef.current = null;
+          try {
+            if (pending.baseRevision === null || pending.baseRevision !== workspaceRevisionRef.current) {
+              const authoritative = await loadWorkspace();
+              workspaceRevisionRef.current = authoritative.revision;
+              presentWorkspaceConflict(pendingWorkspaceWriteRef.current ?? pending, authoritative);
+              break;
+            }
+            const committedRevision = pending.record
+              ? await saveWorkspace(pending.record, workspaceRevisionRef.current)
+              : await clearWorkspace(workspaceRevisionRef.current);
+            workspaceRevisionRef.current = committedRevision;
+            const nextPending = pendingWorkspaceWriteRef.current as PendingWorkspaceWrite | null;
+            if (nextPending?.baseRevision === pending.baseRevision) nextPending.baseRevision = committedRevision;
+          } catch (error) {
+            if (error instanceof WorkspaceConflictError) {
+              try {
+                const authoritative = await loadWorkspace();
+                workspaceRevisionRef.current = authoritative.revision;
+                presentWorkspaceConflict(pendingWorkspaceWriteRef.current ?? pending, authoritative);
+              } catch {
+                if (!pendingWorkspaceWriteRef.current) pendingWorkspaceWriteRef.current = pending;
+                workspaceConflictRecoveryRef.current = true;
+                workspaceHydratedRef.current = false;
+                retryBlocked = true;
+                setLoadError(`${error.message} 当前页面暂时无法读取权威版本；本地最新改动已暂存，但不会自动覆盖另一标签页。`);
+              }
+            } else {
+              if (!pendingWorkspaceWriteRef.current) pendingWorkspaceWriteRef.current = pending;
+              workspaceHydratedRef.current = false;
+              retryBlocked = true;
+              setLoadError(`${pending.failureMessage} 本次改动仍保留在当前页面；恢复本机存储权限后将自动重试。`);
+            }
+            break;
+          }
+        }
+      } catch {
+        workspaceHydratedRef.current = false;
+        retryBlocked = true;
+        const pending = pendingWorkspaceWriteRef.current;
+        setLoadError(pending
+          ? `${pending.failureMessage} 本机工作区尚未安全读取，本次改动仅保留在当前页面；恢复存储权限后将自动重试。`
+          : '本机工作区无法安全读取；恢复站点存储权限后，页面会自动重试。');
+      } finally {
+        workspaceDrainActiveRef.current = false;
+        if (!retryBlocked && pendingWorkspaceWriteRef.current) {
+          workspaceDrainActiveRef.current = true;
+          void pumpWorkspaceStorage();
+        }
+      }
+    };
+    void pumpWorkspaceStorage();
+  }, [presentWorkspaceConflict]);
+
+  const scheduleWorkspaceWrite = useCallback((record: WorkspaceRecord | null, failureMessage: string) => {
+    const conflict = workspaceConflictRef.current;
+    if (conflict) {
+      const updated = { ...conflict, localRecord: record, failureMessage };
+      workspaceConflictGenerationRef.current += 1;
+      workspaceConflictRef.current = updated;
+      setWorkspaceConflict(updated);
+      setLoadError('工作区冲突尚未解决；本页最新改动已保留，但不会写入权威版本。');
+      return;
+    }
+    const existing = pendingWorkspaceWriteRef.current;
+    pendingWorkspaceWriteRef.current = {
+      record,
+      failureMessage,
+      baseRevision: existing?.baseRevision ?? (workspaceHydratedRef.current ? workspaceRevisionRef.current : null),
+    };
+    startWorkspaceStoragePump();
+  }, [startWorkspaceStoragePump]);
+
+  const resolveWorkspaceConflict = useCallback(async (choice: 'authoritative' | 'local') => {
+    if (workspaceConflictBusyRef.current || !workspaceConflictRef.current) return;
+    const startedGeneration = workspaceConflictGenerationRef.current;
+    const startedMutation = workspaceMutationRef.current;
+    workspaceConflictBusyRef.current = true;
+    setWorkspaceConflictBusy(true);
+    try {
+      const authoritative = await loadWorkspace();
+      const conflict = workspaceConflictRef.current;
+      if (!conflict) return;
+      if (workspaceConflictGenerationRef.current !== startedGeneration || workspaceMutationRef.current !== startedMutation) {
+        setLoadError('选择期间本页工作区又发生了变化；最新改动仍保留，请重新确认要采用的版本。');
+        return;
+      }
+      workspaceConflictRef.current = null;
+      workspaceConflictGenerationRef.current += 1;
+      workspaceConflictRecoveryRef.current = false;
+      pendingWorkspaceWriteRef.current = null;
+      setWorkspaceConflict(null);
+      workspaceRevisionRef.current = authoritative.revision;
+      workspaceHydratedRef.current = true;
+      workspaceMutationRef.current += 1;
+      if (choice === 'authoritative') {
+        workspaceRef.current = authoritative.record;
+        setWorkspace(authoritative.record);
+        setLoadError('已采用最新的权威工作区，本页冲突分支未写入。');
+        return;
+      }
+      workspaceRef.current = conflict.localRecord;
+      setWorkspace(conflict.localRecord);
+      pendingWorkspaceWriteRef.current = {
+        record: conflict.localRecord,
+        failureMessage: conflict.failureMessage,
+        baseRevision: authoritative.revision,
+      };
+      setLoadError('已选择保留本页工作区，正在基于最新 revision 提交；若版本再次变化会重新请求确认。');
+      startWorkspaceStoragePump();
+    } catch {
+      setLoadError('暂时无法重新读取权威工作区，冲突尚未解决；两份内容仍保留在当前页面。');
+    } finally {
+      workspaceConflictBusyRef.current = false;
+      setWorkspaceConflictBusy(false);
+    }
+  }, [startWorkspaceStoragePump]);
+
   useEffect(() => {
     let active = true;
+    const generation = ++credentialLoadGenerationRef.current;
     const timer = window.setTimeout(() => {
       if (!active) return;
-      try {
-        const stored = window.localStorage.getItem(MODEL_VAULT_STORAGE_KEY);
-        if (!stored) return;
-        const parsed = JSON.parse(stored) as unknown;
-        if (!Array.isArray(parsed)) throw new Error('invalid');
-        const seenIds = new Set<string>();
-        let migratedKimiModel = false;
-        let needsEndpointRepair = false;
-        const restored = parsed.reduce<PublicCredential[]>((valid, item) => {
+      void (async () => {
+        try {
+          const restoredVault = await loadCredentialVault();
+          if (!active || !shouldApplyCredentialSnapshot(generation, credentialLoadGenerationRef.current, restoredVault.revision, vaultRevisionRef.current)) return;
+          let resolvedRevision = restoredVault.revision;
+          const seenIds = new Set<string>();
+          let migratedKimiModel = false;
+          let needsEndpointRepair = false;
+          const restored = restoredVault.credentials.reduce<ModelCredential[]>((valid, item) => {
           if (!item || typeof item !== 'object') return valid;
-          const entry = item as Partial<PublicCredential>;
+          const entry = item as Partial<ModelCredential>;
           const provider = entry.provider;
           if (provider !== 'openai' && provider !== 'anthropic' && provider !== 'gemini' && provider !== 'kimi' && provider !== 'compatible') return valid;
           if (typeof entry.id !== 'string' || !entry.id || seenIds.has(entry.id) || typeof entry.label !== 'string' || !entry.label.trim() || typeof entry.model !== 'string' || !entry.model.trim() || typeof entry.apiKey !== 'string' || entry.apiKey.length < 8) return valid;
@@ -830,8 +1422,9 @@ export default function Home() {
             needsEndpointRepair = true;
           }
           const restoredEffort = REASONING_OPTIONS.some((option) => option.value === entry.reasoningEffort) ? entry.reasoningEffort as ReasoningEffort : 'default';
-          const restoredContext = Number.isInteger(entry.contextTokens) && Number(entry.contextTokens) >= 8_192 && Number(entry.contextTokens) <= 2_000_000 ? Number(entry.contextTokens) : 128_000;
-          const restoredOutput = Number.isInteger(entry.maxOutputTokens) && Number(entry.maxOutputTokens) >= 2_048 && Number(entry.maxOutputTokens) < restoredContext ? Number(entry.maxOutputTokens) : 16_000;
+          const restoredContext = Number.isInteger(entry.contextTokens) && Number(entry.contextTokens) >= 32_768 && Number(entry.contextTokens) <= 2_000_000 ? Number(entry.contextTokens) : 128_000;
+          const safeDefaultOutput = Math.min(8_000, Math.max(2_048, restoredContext - 16_001));
+          const restoredOutput = Number.isInteger(entry.maxOutputTokens) && Number(entry.maxOutputTokens) >= 2_048 && Number(entry.maxOutputTokens) <= 131_072 && Number(entry.maxOutputTokens) + 16_000 < restoredContext ? Number(entry.maxOutputTokens) : safeDefaultOutput;
           const legacyKimiModel = provider === 'kimi' && entry.model.trim().toLowerCase() === 'kimi-k3';
           if (legacyKimiModel) migratedKimiModel = true;
           seenIds.add(entry.id);
@@ -846,52 +1439,333 @@ export default function Home() {
             contextTokens: restoredContext,
             maxOutputTokens: restoredOutput,
             keyHint: typeof entry.keyHint === 'string' ? entry.keyHint : `•••• ${entry.apiKey.slice(-4)}`,
+            secretPersistence: entry.secretPersistence === 'remembered' ? 'remembered' : 'session',
             verifiedAt: normalizedEndpoint && !legacyKimiModel && typeof entry.verifiedAt === 'string' && !Number.isNaN(Date.parse(entry.verifiedAt)) ? entry.verifiedAt : undefined,
             verifiedLatencyMs: normalizedEndpoint && !legacyKimiModel && Number.isInteger(entry.verifiedLatencyMs) && Number(entry.verifiedLatencyMs) > 0 && Number(entry.verifiedLatencyMs) < 300_000 ? Number(entry.verifiedLatencyMs) : undefined,
             createdAt: typeof entry.createdAt === 'string' ? entry.createdAt : new Date().toISOString(),
             updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : new Date().toISOString(),
           });
           return valid;
-        }, []).slice(0, 20);
-        const savedSelection = window.localStorage.getItem(MODEL_SELECTION_STORAGE_KEY) || '';
-        const usableRestored = restored.filter((item) => Boolean(item.endpoint));
-        const restoredSelection = usableRestored.some((item) => item.id === savedSelection) ? savedSelection : usableRestored[0]?.id || '';
-        const normalizedStorage = JSON.stringify(restored);
-        if (normalizedStorage !== stored) window.localStorage.setItem(MODEL_VAULT_STORAGE_KEY, normalizedStorage);
-        setCredentials(restored);
-        setSelectedCredential(restoredSelection);
-        if (needsEndpointRepair) setLoadError('旧配置中没有你自行填写的 Base URL。Key 仍保留在本浏览器；请在模型设置中点击“编辑”补充地址并验证。');
-        else if (migratedKimiModel) setLoadError('已将旧 Kimi 模型 ID“kimi-k3”自动更正为“k3”；建议在模型设置中重新验证连接。');
-        else if (restored.length !== parsed.length) setLoadError('部分旧的或无效模型配置已被忽略，请在模型设置中核对。');
-      } catch {
-        setLoadError('当前浏览器中的模型配置无法读取。你可以在模型设置中重新添加。');
-      }
+          }, []);
+          const usableRestored = restored.filter((item) => Boolean(item.endpoint));
+          const restoredSelection = usableRestored.some((item) => item.id === restoredVault.selectedId) ? restoredVault.selectedId : usableRestored[0]?.id || '';
+          const needsVaultUpdate = restoredSelection !== restoredVault.selectedId
+            || restored.length !== restoredVault.credentials.length
+            || restored.some((credential, index) => credentialFingerprint(credential) !== credentialFingerprint(restoredVault.credentials[index]));
+          if (needsVaultUpdate) {
+            const version = await saveCredentialVault(restored, restoredSelection, restoredVault.revision);
+            resolvedRevision = version.revision;
+            if (!active || !shouldApplyCredentialSnapshot(generation, credentialLoadGenerationRef.current, resolvedRevision, vaultRevisionRef.current)) return;
+          }
+          if (!shouldApplyCredentialSnapshot(generation, credentialLoadGenerationRef.current, resolvedRevision, vaultRevisionRef.current)) return;
+          vaultRevisionRef.current = resolvedRevision;
+          credentialsRef.current = restored;
+          selectedCredentialRef.current = restoredSelection;
+          setCredentials(restored);
+          setSelectedCredential(restoredSelection);
+          credentialHydratedRef.current = true;
+          setCredentialHydrated(true);
+          if (restoredVault.notice) setLoadError(restoredVault.notice);
+          else if (needsEndpointRepair) setLoadError('旧配置缺少可用的 Base URL。Key 已保留在当前会话；请在模型设置中补充地址并重新验证。');
+          else if (migratedKimiModel) setLoadError('已将旧 Kimi 模型 ID“kimi-k3”自动更正为“k3”；建议在模型设置中重新验证连接。');
+          else if (restored.length !== restoredVault.credentials.length) setLoadError('部分旧的或无效模型配置已被忽略，请在模型设置中核对。');
+        } catch {
+          if (active && generation === credentialLoadGenerationRef.current) {
+            credentialHydratedRef.current = false;
+            setCredentialHydrated(false);
+            setLoadError('当前浏览器中的模型配置无法安全读取；为避免覆盖已有密钥，模型设置暂时锁定。请恢复站点存储权限后重新聚焦页面或刷新。');
+          }
+        }
+      })();
+      startWorkspaceStoragePump();
     }, 0);
     return () => {
       active = false;
       window.clearTimeout(timer);
     };
+  }, [startWorkspaceStoragePump]);
+
+  useEffect(() => {
+    let active = true;
+    let channel: BroadcastChannel | null = null;
+    const sameVault = (restored: Awaited<ReturnType<typeof loadCredentialVault>>) => restored.selectedId === selectedCredentialRef.current
+      && restored.credentials.length === credentialsRef.current.length
+      && restored.credentials.every((credential, index) => credentialFingerprint(credential) === credentialFingerprint(credentialsRef.current[index]));
+    const failClosed = (revision: number, message: string, purgeCredentials = true, clearMemory = purgeCredentials) => {
+      if (!active) return;
+      invalidateCredentialVaultOperations(purgeCredentials);
+      credentialLoadGenerationRef.current += 1;
+      credentialHydratedRef.current = false;
+      setCredentialHydrated(false);
+      vaultRevisionRef.current = Math.max(vaultRevisionRef.current, revision);
+      if (purgeCredentials) purgeSessionCredentialVault();
+      if (clearMemory) {
+        credentialsRef.current = [];
+        selectedCredentialRef.current = '';
+        setCredentials([]);
+        setSelectedCredential('');
+      }
+      setCredentialEpoch((current) => current + 1);
+      setSettingsOpen(false);
+      setLoadError(message);
+    };
+    const reconcile = (minimumRevision = 0, announce = false) => {
+      const wasHydratedAtStart = credentialHydratedRef.current;
+      credentialHydratedRef.current = false;
+      setCredentialHydrated(false);
+      const generation = ++credentialLoadGenerationRef.current;
+      void loadCredentialVault().then((restored) => {
+        if (!active || restored.revision < minimumRevision
+          || !shouldApplyCredentialSnapshot(generation, credentialLoadGenerationRef.current, restored.revision, vaultRevisionRef.current)) return;
+        credentialHydratedRef.current = true;
+        setCredentialHydrated(true);
+        if (restored.revision === vaultRevisionRef.current && sameVault(restored)) {
+          if (!wasHydratedAtStart) setLoadError(restored.notice || '已重新核对本机模型配置，模型设置现已可用。');
+          return;
+        }
+        vaultRevisionRef.current = restored.revision;
+        credentialsRef.current = restored.credentials;
+        selectedCredentialRef.current = restored.selectedId;
+        setCredentials(restored.credentials);
+        setSelectedCredential(restored.selectedId);
+        setCredentialEpoch((current) => current + 1);
+        setSettingsOpen(false);
+        setLoadError(restored.notice || (announce ? '另一个标签页已更新模型配置；当前页面已同步，未恢复旧密钥。' : '已重新核对本机模型配置。'));
+      }).catch(() => {
+        if (!active || generation !== credentialLoadGenerationRef.current) return;
+        if (minimumRevision > vaultRevisionRef.current) {
+          failClosed(minimumRevision, '另一个标签页修改了凭据存储，但当前页面无法安全读取；为避免继续使用旧密钥，已隔离本页内存中的模型配置。', false, true);
+        } else {
+          failClosed(vaultRevisionRef.current, announce
+            ? '另一个标签页修改了凭据存储，但新旧版本无法安全合并；当前分析已取消，本页内存密钥已隔离。请关闭旧标签页后在模型设置中清除所有密钥并重新添加。'
+            : '本机凭据存储核对失败；当前分析已取消，本页内存密钥已隔离，会话副本仍保留以便恢复。请重新聚焦页面，或在模型设置中显式清除。', false, true);
+        }
+      });
+    };
+    const handleRevision = (value: { revision?: unknown; source?: unknown; cleared?: unknown }) => {
+      const revision = Number(value.revision);
+      if (value.source === CREDENTIAL_VAULT_SOURCE_ID || !Number.isSafeInteger(revision) || revision <= vaultRevisionRef.current) return;
+      if (value.cleared === true) {
+        failClosed(revision, '另一个标签页已清除全部模型配置；当前分析已取消，本页旧密钥已失效。');
+      } else {
+        failClosed(revision, '另一个标签页已更新模型配置；当前请求入口已锁定，旧内存密钥已隔离，正在读取权威版本。', false, true);
+      }
+      reconcile(revision, true);
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === CREDENTIAL_VAULT_LEGACY_V1_SELECTION_KEY
+        || event.key === CREDENTIAL_VAULT_LEGACY_SELECTION_KEY) {
+        reconcile(0, true);
+        return;
+      }
+      if (event.key?.startsWith(CREDENTIAL_VAULT_LEGACY_TOMBSTONE_PREFIX)) {
+        const deletedId = event.key.slice(CREDENTIAL_VAULT_LEGACY_TOMBSTONE_PREFIX.length);
+        if (!deletedId) {
+          failClosed(vaultRevisionRef.current, '旧版标签页写入了无法识别的删除标记；当前分析已取消，本页密钥已暂时清空。');
+        } else {
+          failClosed(vaultRevisionRef.current, '旧版标签页删除了一个模型配置；当前分析已取消，正在按删除标记核对受影响的密钥。', false);
+          const next = removeCredentialFromSnapshot(credentialsRef.current, selectedCredentialRef.current, deletedId);
+          credentialsRef.current = next.credentials;
+          selectedCredentialRef.current = next.selectedId;
+          setCredentials(next.credentials);
+          setSelectedCredential(next.selectedId);
+        }
+        reconcile(0, true);
+        return;
+      }
+      if (event.key === CREDENTIAL_VAULT_LEGACY_CLEAR_KEY) {
+        failClosed(vaultRevisionRef.current, '旧版标签页清除了模型配置；当前分析已取消，本页先行清空密钥并正在核对权威版本。');
+        reconcile(0, true);
+        return;
+      }
+      if (event.key === CREDENTIAL_VAULT_LEGACY_V1_KEY) {
+        failClosed(vaultRevisionRef.current, '旧版标签页更新或删除了 v1 模型配置；当前分析已取消，正在按来源标记隔离受影响的密钥。', false, true);
+        reconcile(0, true);
+        return;
+      }
+      if (event.key === CREDENTIAL_VAULT_LEGACY_V3_KEY
+        || event.key === CREDENTIAL_VAULT_LEGACY_V2_PROFILE_KEY
+        || event.key === CREDENTIAL_VAULT_LEGACY_V2_SECRET_KEY) {
+        failClosed(vaultRevisionRef.current, '旧版标签页写入了新的长期配置；当前分析已取消，本页内存中的密钥已隔离，正在不破坏当前会话副本的前提下重新核对。', false, true);
+        reconcile(0, true);
+        return;
+      }
+      if (event.key === CREDENTIAL_VAULT_PULSE_KEY && event.newValue) {
+        try { handleRevision(JSON.parse(event.newValue) as { revision?: unknown; source?: unknown; cleared?: unknown }); }
+        catch { /* ignore malformed cross-tab pulses */ }
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') reconcile();
+    };
+    const onFocus = () => reconcile();
+    const onPageShow = () => reconcile();
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        channel = new BroadcastChannel(CREDENTIAL_VAULT_BROADCAST_CHANNEL);
+        channel.onmessage = (event: MessageEvent<{ revision?: unknown; source?: unknown; cleared?: unknown }>) => handleRevision(event.data || {});
+      }
+    } catch {
+      channel = null;
+    }
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('pageshow', onPageShow);
+    document.addEventListener('visibilitychange', onVisibility);
+    const interval = window.setInterval(() => reconcile(), 15_000);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('pageshow', onPageShow);
+      document.removeEventListener('visibilitychange', onVisibility);
+      channel?.close();
+    };
   }, []);
 
+  useEffect(() => {
+    let active = true;
+    let channel: BroadcastChannel | null = null;
+    const onRevision = (event: MessageEvent<{ revision?: unknown }>) => {
+      const revision = Number(event.data?.revision);
+      if (!Number.isSafeInteger(revision) || revision <= workspaceRevisionRef.current) return;
+      if (workspaceConflictRef.current) {
+        setLoadError('冲突等待选择期间，另一标签页又更新了工作区；选择时会重新读取其最新版本。');
+        return;
+      }
+      if (workspaceDrainActiveRef.current || pendingWorkspaceWriteRef.current) {
+        setLoadError('另一个标签页已更新工作区；当前未保存改动已停止同步，请刷新后选择要保留的版本。');
+        return;
+      }
+      const mutation = workspaceMutationRef.current;
+      void loadWorkspace().then((restored) => {
+        if (!active || restored.revision < revision || workspaceMutationRef.current !== mutation || workspaceDrainActiveRef.current || pendingWorkspaceWriteRef.current) return;
+        workspaceRevisionRef.current = restored.revision;
+        workspaceHydratedRef.current = true;
+        workspaceMutationRef.current += 1;
+        workspaceRef.current = restored.record;
+        setWorkspace(restored.record);
+        setLoadError(restored.record ? '另一个标签页已更新工作区，当前页面已同步。' : '另一个标签页已清除工作区，当前页面已同步。');
+      }).catch(() => {
+        if (active) {
+          workspaceHydratedRef.current = false;
+          setLoadError('另一个标签页更新了工作区，但当前页面无法读取新版本；恢复本机存储前不会继续写入。');
+        }
+      });
+    };
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        channel = new BroadcastChannel(WORKSPACE_BROADCAST_CHANNEL);
+        channel.onmessage = onRevision;
+      }
+    } catch {
+      channel = null;
+    }
+    let reconcileActive = false;
+    const reconcileWorkspace = () => {
+      if (!active) return;
+      if (workspaceConflictRef.current) return;
+      if (!workspaceHydratedRef.current) {
+        startWorkspaceStoragePump();
+        return;
+      }
+      if (reconcileActive || workspaceDrainActiveRef.current || pendingWorkspaceWriteRef.current) return;
+      reconcileActive = true;
+      const mutation = workspaceMutationRef.current;
+      void loadWorkspace().then((restored) => {
+        if (!active
+          || restored.revision <= workspaceRevisionRef.current
+          || workspaceMutationRef.current !== mutation
+          || workspaceDrainActiveRef.current
+          || pendingWorkspaceWriteRef.current) return;
+        workspaceRevisionRef.current = restored.revision;
+        workspaceHydratedRef.current = true;
+        workspaceMutationRef.current += 1;
+        workspaceRef.current = restored.record;
+        setWorkspace(restored.record);
+        setLoadError(restored.record ? '检测到另一标签页保存了更新的工作区，当前页面已同步。' : '检测到另一标签页清除了工作区，当前页面已同步。');
+      }).catch(() => {
+        // A later focus or interval retries; known local state remains readable meanwhile.
+      }).finally(() => {
+        reconcileActive = false;
+      });
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') reconcileWorkspace();
+    };
+    window.addEventListener('focus', reconcileWorkspace);
+    window.addEventListener('pageshow', reconcileWorkspace);
+    document.addEventListener('visibilitychange', onVisibility);
+    const interval = window.setInterval(reconcileWorkspace, 15_000);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+      window.removeEventListener('focus', reconcileWorkspace);
+      window.removeEventListener('pageshow', reconcileWorkspace);
+      document.removeEventListener('visibilitychange', onVisibility);
+      channel?.close();
+    };
+  }, [startWorkspaceStoragePump]);
+
   const handleReport = (nextReport: FigureReport, previewUrl: string, credentialId: string) => {
-    setReportPreview(previewUrl);
-    setReportCredentialId(credentialId);
-    setReport(nextReport);
+    const nextWorkspace: WorkspaceRecord = {
+      version: 1,
+      report: nextReport,
+      referenceImage: previewUrl,
+      credentialId,
+      activeTab: 'overview',
+      checkedItems: [],
+      comparison: { candidateImage: '', candidateName: '', comparison: null },
+      updatedAt: new Date().toISOString(),
+    };
+    workspaceMutationRef.current += 1;
+    workspaceRef.current = nextWorkspace;
+    setWorkspace(nextWorkspace);
+    scheduleWorkspaceWrite(nextWorkspace, '报告已生成，但浏览器无法把工作区保存到本机。');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const usableCredentials = credentials.filter((item) => Boolean(item.endpoint));
-  const settings = <CredentialSettings open={settingsOpen} credentials={credentials} onClose={() => setSettingsOpen(false)} onChanged={updateCredentials} />;
+  const handleWorkspaceChange = useCallback((patch: Partial<WorkspaceRecord>) => {
+    const current = workspaceRef.current;
+    if (!current) return;
+    const nextWorkspace = { ...current, ...patch, updatedAt: typeof patch.updatedAt === 'string' ? patch.updatedAt : new Date().toISOString() };
+    workspaceMutationRef.current += 1;
+    workspaceRef.current = nextWorkspace;
+    setWorkspace(nextWorkspace);
+    scheduleWorkspaceWrite(nextWorkspace, '工作区已更新，但浏览器无法保存最新状态。');
+  }, [scheduleWorkspaceWrite]);
 
-  if (report) {
-    return <><ReportWorkspace report={report} previewUrl={reportPreview} credential={credentials.find((item) => item.id === reportCredentialId)} onNew={() => setReport(null)} onSettings={() => setSettingsOpen(true)} />{settings}</>;
+  const startNewAnalysis = useCallback(() => {
+    workspaceMutationRef.current += 1;
+    workspaceRef.current = null;
+    setWorkspace(null);
+    scheduleWorkspaceWrite(null, '页面已切换到新分析，但旧的本机工作区未能清除。');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, [scheduleWorkspaceWrite]);
+
+  const usableCredentials = credentials.filter((item) => Boolean(item.endpoint));
+  const settings = settingsOpen ? <CredentialSettings credentials={credentials} locked={!credentialHydrated} canUseCredentials={canUseCredentials} onClose={closeSettings} onCommit={commitCredential} onRemove={removeCredential} onClear={clearCredentials} /> : null;
+  const workspaceConflictNotice = workspaceConflict ? (
+    <div className="global-alert workspace-conflict-alert" role="alert">
+      <span>本页工作区与另一标签页的版本发生冲突。系统没有自动覆盖任何一方，请选择保留哪一份。</span>
+      <div className="workspace-conflict-actions">
+        <button type="button" disabled={workspaceConflictBusy} onClick={() => { void resolveWorkspaceConflict('authoritative'); }}>采用另一标签页版本</button>
+        <button type="button" disabled={workspaceConflictBusy} onClick={() => { void resolveWorkspaceConflict('local'); }}>保留本页并重新提交</button>
+      </div>
+    </div>
+  ) : null;
+
+  if (workspace) {
+    return <>{loadError && <div className="global-alert" role="status">{loadError}</div>}{workspaceConflictNotice}<ReportWorkspace workspace={workspace} credential={credentials.find((item) => item.id === workspace.credentialId)} credentialReady={credentialHydrated} canUseCredentials={canUseCredentials} credentialEpoch={credentialEpoch} onWorkspaceChange={handleWorkspaceChange} onNew={startNewAnalysis} onSettings={openSettings} />{settings}</>;
   }
 
   return (
     <main className="app-shell">
-      <Topbar onSettings={() => setSettingsOpen(true)} />
-      {loadError && <div className="global-alert">{loadError}</div>}
-      <Intake credentials={usableCredentials} selectedCredential={selectedCredential} onSelectCredential={selectCredential} onOpenSettings={() => setSettingsOpen(true)} onReport={handleReport} />
+      <Topbar onSettings={openSettings} />
+      {loadError && <div className="global-alert" role="status">{loadError}</div>}
+      {workspaceConflictNotice}
+      <Intake credentials={usableCredentials} credentialReady={credentialHydrated} canUseCredentials={canUseCredentials} selectedCredential={selectedCredential} credentialEpoch={credentialEpoch} onSelectCredential={selectCredential} onOpenSettings={openSettings} onReport={handleReport} />
       <footer className="footer-line">报告包括：逐图说明、数据与方法、复现步骤、代码框架、Prompt 和核查项。</footer>
       {settings}
     </main>

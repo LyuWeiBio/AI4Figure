@@ -1,0 +1,57 @@
+import type { ModelCredential } from '../types';
+import { MAX_MODEL_CREDENTIALS, MAX_MODEL_CREDENTIALS_PER_PERSISTENCE } from '../credential-limits';
+
+export type CommitResult = { ok: true } | { ok: false; reason: 'conflict' | 'deleted' | 'limit' | 'storage' };
+
+export type CommitDecision =
+  | { ok: true; next: ModelCredential[] }
+  | { ok: false; reason: 'conflict' | 'deleted' | 'limit' };
+
+export function shouldApplyCredentialSnapshot(
+  startedGeneration: number,
+  currentGeneration: number,
+  snapshotRevision: number,
+  currentRevision: number,
+) {
+  return startedGeneration === currentGeneration && snapshotRevision >= currentRevision;
+}
+
+export function removeCredentialFromSnapshot(
+  current: ModelCredential[],
+  selectedId: string,
+  deletedId: string,
+) {
+  const credentials = current.filter((credential) => credential.id !== deletedId);
+  const selectedStillUsable = credentials.some((credential) => credential.id === selectedId && Boolean(credential.endpoint));
+  const nextSelectedId = selectedStillUsable
+    ? selectedId
+    : credentials.find((credential) => Boolean(credential.endpoint))?.id || '';
+  return { credentials, selectedId: nextSelectedId };
+}
+
+export function commitCredentialVersioned(
+  current: ModelCredential[],
+  credential: ModelCredential,
+  expectedUpdatedAt?: string,
+): CommitDecision {
+  const currentIndex = current.findIndex((item) => item.id === credential.id);
+  if (expectedUpdatedAt !== undefined) {
+    if (currentIndex < 0) return { ok: false, reason: 'deleted' };
+    if (current[currentIndex].updatedAt !== expectedUpdatedAt) return { ok: false, reason: 'conflict' };
+  } else if (currentIndex >= 0) {
+    return { ok: false, reason: 'conflict' };
+  }
+
+  const next = currentIndex >= 0
+    ? current.map((item, index) => index === currentIndex ? credential : item)
+    : [credential, ...current];
+  const sessionCount = next.filter((item) => item.secretPersistence === 'session').length;
+  const rememberedCount = next.length - sessionCount;
+  if (next.length > MAX_MODEL_CREDENTIALS
+    || sessionCount > MAX_MODEL_CREDENTIALS_PER_PERSISTENCE
+    || rememberedCount > MAX_MODEL_CREDENTIALS_PER_PERSISTENCE) {
+    return { ok: false, reason: 'limit' };
+  }
+
+  return { ok: true, next };
+}

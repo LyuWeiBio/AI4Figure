@@ -1,0 +1,125 @@
+import type { AnalysisStreamEvent, ApiProblem } from '../types';
+import { analysisStreamEventSchema } from '../runtime-schemas';
+
+export class ApiRequestError extends Error {
+  constructor(readonly problem: ApiProblem, readonly status = 0) {
+    super(problem.message);
+  }
+}
+
+async function boundedResponseText(response: Response, maxBytes: number) {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  let bytes = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    bytes += value.byteLength;
+    if (bytes > maxBytes) {
+      await reader.cancel();
+      throw new ApiRequestError({ code: 'RESPONSE_TOO_LARGE', message: '服务返回的数据超过安全上限。' }, response.status);
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+  return text + decoder.decode();
+}
+
+async function safeProblem(response: Response): Promise<ApiProblem> {
+  const requestId = response.headers.get('x-request-id') || undefined;
+  let text = '';
+  try {
+    text = await boundedResponseText(response, 64_000);
+  } catch (error) {
+    if (error instanceof ApiRequestError) return { ...error.problem, requestId };
+    return { code: `HTTP_${response.status}`, message: `服务返回 HTTP ${response.status}，且错误正文无法读取。`, requestId };
+  }
+  try {
+    const value = JSON.parse(text) as Partial<ApiProblem>;
+    return {
+      code: typeof value.code === 'string' ? value.code : `HTTP_${response.status}`,
+      message: typeof value.message === 'string' ? value.message : '请求失败，请稍后重试。',
+      requestId: typeof value.requestId === 'string' ? value.requestId : requestId,
+      phase: typeof value.phase === 'string' ? value.phase : undefined,
+      retryable: value.retryable === true,
+    };
+  } catch {
+    return { code: `HTTP_${response.status}`, message: `服务返回 HTTP ${response.status}，请稍后重试。`, requestId, retryable: response.status >= 500 };
+  }
+}
+
+export async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
+  const response = await fetch(url, init);
+  if (!response.ok) throw new ApiRequestError(await safeProblem(response), response.status);
+  const contentType = response.headers.get('content-type') || '';
+  if (!contentType.includes('json')) throw new ApiRequestError({ code: 'RESPONSE_TYPE_INVALID', message: '服务返回了非 JSON 响应。', requestId: response.headers.get('x-request-id') || undefined }, response.status);
+  try {
+    return JSON.parse(await boundedResponseText(response, 256_000)) as T;
+  } catch (error) {
+    if (error instanceof ApiRequestError) throw error;
+    throw new ApiRequestError({ code: 'RESPONSE_JSON_INVALID', message: '服务返回了不完整的 JSON。', requestId: response.headers.get('x-request-id') || undefined }, response.status);
+  }
+}
+
+export async function consumeAnalysisStream(
+  response: Response,
+  onEvent: (event: AnalysisStreamEvent) => void,
+  signal: AbortSignal,
+) {
+  if (!response.ok) throw new ApiRequestError(await safeProblem(response), response.status);
+  if (!response.body || !(response.headers.get('content-type') || '').includes('application/x-ndjson')) {
+    throw new ApiRequestError({ code: 'STREAM_UNAVAILABLE', message: '服务没有返回可读取的进度流。', requestId: response.headers.get('x-request-id') || undefined }, response.status);
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let receivedBytes = 0;
+  let terminalCount = 0;
+  const expectedRequestId = response.headers.get('x-request-id') || '';
+  const onAbort = () => reader.cancel(signal.reason).catch(() => undefined);
+  signal.addEventListener('abort', onAbort, { once: true });
+  const acceptLine = (line: string) => {
+    let value: unknown;
+    try { value = JSON.parse(line); }
+    catch { throw new ApiRequestError({ code: 'STREAM_JSON_INVALID', message: '服务进度流包含无效 JSON。', requestId: expectedRequestId || undefined }); }
+    const parsed = analysisStreamEventSchema.safeParse(value);
+    if (!parsed.success) throw new ApiRequestError({ code: 'STREAM_EVENT_INVALID', message: '服务进度流包含结构无效的数据。', requestId: expectedRequestId || undefined });
+    const event = parsed.data as AnalysisStreamEvent;
+    if (expectedRequestId && event.requestId !== expectedRequestId) {
+      throw new ApiRequestError({ code: 'STREAM_REQUEST_MISMATCH', message: '服务进度流与当前请求不匹配。', requestId: expectedRequestId });
+    }
+    if (terminalCount) throw new ApiRequestError({ code: 'STREAM_AFTER_TERMINAL', message: '服务在终态之后继续发送了数据。', requestId: expectedRequestId || undefined });
+    if (event.type === 'complete' || event.type === 'error') terminalCount += 1;
+    onEvent(event);
+    if (event.type === 'error') throw new ApiRequestError(event);
+  };
+  try {
+    while (true) {
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      const { done, value } = await reader.read();
+      if (done) break;
+      receivedBytes += value.byteLength;
+      if (receivedBytes > 2_000_000) {
+        await reader.cancel();
+        throw new ApiRequestError({ code: 'STREAM_TOO_LARGE', message: '服务进度流超过安全上限。' });
+      }
+      buffer += decoder.decode(value, { stream: true });
+      let lineEnd = buffer.indexOf('\n');
+      while (lineEnd >= 0) {
+        const line = buffer.slice(0, lineEnd).trim();
+        buffer = buffer.slice(lineEnd + 1);
+        if (line) acceptLine(line);
+        lineEnd = buffer.indexOf('\n');
+      }
+    }
+    if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+    if (buffer.trim()) acceptLine(buffer);
+    if (terminalCount !== 1) throw new ApiRequestError({ code: 'STREAM_INCOMPLETE', message: '服务进度流在完整结果前结束。', requestId: expectedRequestId || undefined });
+  } catch (error) {
+    await reader.cancel(error).catch(() => undefined);
+    throw error;
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
