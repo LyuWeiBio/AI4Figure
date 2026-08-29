@@ -1,5 +1,5 @@
-import type { AnalysisStreamEvent, ApiProblem } from '../types';
-import { analysisStreamEventSchema } from '../runtime-schemas';
+import type { AnalysisStreamEvent, ApiProblem, ConnectionResult, ProviderId } from '../types';
+import { analysisStreamEventSchema, connectionResultSchema } from '../runtime-schemas';
 
 export class ApiRequestError extends Error {
   constructor(readonly problem: ApiProblem, readonly status = 0) {
@@ -60,6 +60,29 @@ export async function requestJson<T>(url: string, init: RequestInit): Promise<T>
     if (error instanceof ApiRequestError) throw error;
     throw new ApiRequestError({ code: 'RESPONSE_JSON_INVALID', message: '服务返回了不完整的 JSON。', requestId: response.headers.get('x-request-id') || undefined }, response.status);
   }
+}
+
+export async function requestConnectionValidation(
+  init: RequestInit,
+  expected: { provider: ProviderId; model: string; endpoint: string },
+): Promise<ConnectionResult> {
+  const value = await requestJson<unknown>('/api/validate-connection', init);
+  const parsed = connectionResultSchema.safeParse(value);
+  if (!parsed.success) {
+    throw new ApiRequestError({
+      code: 'CONNECTION_RESULT_INVALID',
+      message: '连接验证返回的数据不完整，配置未保存。',
+    });
+  }
+  if (parsed.data.provider !== expected.provider
+    || parsed.data.model !== expected.model
+    || parsed.data.endpoint !== expected.endpoint) {
+    throw new ApiRequestError({
+      code: 'CONNECTION_RESULT_MISMATCH',
+      message: '连接验证结果与当前模型配置不匹配，配置未保存。',
+    });
+  }
+  return parsed.data as ConnectionResult;
 }
 
 export async function consumeAnalysisStream(

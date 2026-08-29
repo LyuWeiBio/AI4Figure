@@ -11,14 +11,49 @@ function losslessWebpDataUrl(width: number, height: number, version = 0) {
   const heightBits = height - 1;
   const bytes = Buffer.alloc(30);
   bytes.write('RIFF', 0, 'ascii');
+  bytes.writeUInt32LE(bytes.length - 8, 4);
   bytes.write('WEBP', 8, 'ascii');
   bytes.write('VP8L', 12, 'ascii');
+  bytes.writeUInt32LE(bytes.length - 20, 16);
   bytes[20] = 0x2f;
   bytes[21] = widthBits & 0xff;
   bytes[22] = ((widthBits >> 8) & 0x3f) | ((heightBits & 0x03) << 6);
   bytes[23] = (heightBits >> 2) & 0xff;
   bytes[24] = ((heightBits >> 10) & 0x0f) | ((version & 0x07) << 5);
   return `data:image/webp;base64,${bytes.toString('base64')}`;
+}
+
+function crc32(bytes: Buffer) {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit += 1) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Buffer) {
+  const output = Buffer.alloc(12 + data.length);
+  const typeBytes = Buffer.from(type);
+  output.writeUInt32BE(data.length);
+  output.set(typeBytes, 4);
+  output.set(data, 8);
+  output.writeUInt32BE(crc32(Buffer.concat([typeBytes, data])), 8 + data.length);
+  return output;
+}
+
+function corruptButCompletePng() {
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(1, 0);
+  header.writeUInt32BE(1, 4);
+  header[8] = 8;
+  header[9] = 6;
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', header),
+    pngChunk('IDAT', Buffer.from([0])),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
 }
 
 describe('image input validation', () => {
@@ -36,12 +71,50 @@ describe('image input validation', () => {
     const bytes = Buffer.from(tinyPngBase64, 'base64');
     bytes.writeUInt32BE(20_000, 16);
     const forged = `data:image/png;base64,${bytes.toString('base64')}`;
-    expect(() => parseImageDataUrl(forged)).toThrow(/像素尺寸过大/);
+    expect(() => parseImageDataUrl(forged)).toThrow(/无法读取图片尺寸/);
+  });
+
+  it('rejects truncated PNG, JPEG, and WebP containers instead of trusting dimension bytes', () => {
+    const truncatedPng = Buffer.alloc(24);
+    truncatedPng.set([0x89, 0x50, 0x4e, 0x47]);
+    truncatedPng.writeUInt32BE(64, 16);
+    truncatedPng.writeUInt32BE(64, 20);
+    const truncatedJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x40, 0x00, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    const truncatedWebp = Buffer.alloc(30);
+    truncatedWebp.write('RIFF', 0, 'ascii');
+    truncatedWebp.write('WEBP', 8, 'ascii');
+    truncatedWebp.write('VP8L', 12, 'ascii');
+    truncatedWebp[20] = 0x2f;
+    for (const [mime, bytes] of [
+      ['image/png', truncatedPng],
+      ['image/jpeg', truncatedJpeg],
+      ['image/webp', truncatedWebp],
+    ] as const) {
+      expect(() => parseImageDataUrl(`data:${mime};base64,${bytes.toString('base64')}`)).toThrow(/无法读取图片尺寸/);
+    }
+  });
+
+  it('accepts a complete JPEG container with scan data and EOI', () => {
+    const jpeg = '/9j/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAAwADADASIAAhEBAxEB/8QAGgAAAgIDAAAAAAAAAAAAAAAAAAgEBQYHCf/EADsQAAAFAgMDARkBAAAAAAAAAAABAgMEBREGEmEhMVEHCBMUFRcYIiMyMzRBUmVmcXKRk6GipKXB4uP/xAAXAQEBAQEAAAAAAAAAAAAAAAAGBQQH/8QALhEAAQMBBAcIAwAAAAAAAAAAAQACAxEEBSExBhNBUWKh4RIUFjJhY3HBouLw/9oADAMBAAIRAxEAPwCGAAAeXYUBtQoFUnM02nSJkk7NMoNZ66es9warCldh4mw3Tq1TV5ok5lLyOKbltSepHcj1IxRsA8x+EN0scKxN24/StQAAKCIJSgBtRVYrrsPDOG6jWqkvLEgsqeXxVYtiS1M7EWpkJ3cOLl1THxZ7P5fqkQ5YK33ijsK4PP2+lP79w21zGWOvDsFz3fKmQMx/EbL5KIvbMLXiuuzMTYkqNaqS80uc8p5fBNz2JLQisRaEQg0+W5BmsSmDs40olFroN0ETYwGE4b0ZvC2vtszpnDPIbvRdTABI6fLbnQmJTB3bdSSi00EgLm6MBwDhNgeHqjpvUg0LOfROoMA5Z8ATOUfDbFFj17pREJ4npFovPzfsXYp7tNiI9vjuZFusM/ACirpVetG9NvxP+w0r1OfOn2/9DooErCG4bDBa9Zr21pSmJGddym3haJIezqzStfpU+GKO5RIS4q5fRLebMjteTLfeW8xcAAGkUTIWCNgoB/bVDe8vcXOzK//Z';
+    expect(parseImageDataUrl(`data:image/jpeg;base64,${jpeg}`)).toMatchObject({ width: 48, height: 48 });
   });
 
   it('reads the full lossless WebP height bit field and rejects a pixel bomb', () => {
-    expect(parseImageDataUrl(losslessWebpDataUrl(1_237, 4_321))).toMatchObject({ width: 1_237, height: 4_321 });
+    const validTallWebp = 'UklGRiYAAABXRUJQVlA4TBkAAAAvAQA4BAdQiirUo/8BIUHC//NGI/of9j8QAA==';
+    expect(parseImageDataUrl(`data:image/webp;base64,${validTallWebp}`)).toMatchObject({ width: 2, height: 4_321 });
     expect(() => parseImageDataUrl(losslessWebpDataUrl(5_000, 5_000))).toThrow(/像素尺寸过大/);
+  });
+
+  it('rejects complete containers whose compressed image payload cannot decode', () => {
+    const corruptJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0, 0x0b, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xff, 0xda, 0, 8, 1, 1, 0, 0, 0x3f, 0, 0, 0xff, 0xd9]);
+    const corruptWebp = Buffer.from(losslessWebpDataUrl(1, 1).split(',')[1], 'base64');
+    for (const [mime, bytes] of [
+      ['image/png', corruptButCompletePng()],
+      ['image/jpeg', corruptJpeg],
+      ['image/webp', corruptWebp],
+    ] as const) {
+      expect(() => parseImageDataUrl(`data:${mime};base64,${bytes.toString('base64')}`)).toThrow(/压缩数据损坏/);
+    }
   });
 
   it('rejects unsupported lossless WebP bitstream versions', () => {

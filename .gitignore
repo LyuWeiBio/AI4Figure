@@ -34,6 +34,7 @@ yarn-error.log*
 .vercel
 next-env.d.ts
 /dist/
+/.ai4figure-runtime/
 /.wrangler/
 /outputs/
 /work/

@@ -7,6 +7,22 @@ const phase = z.enum(['queued', 'preparing', 'analyzing', 'synthesizing', 'final
 const requestId = z.string().min(8).max(80);
 const dataImage = z.string().max(6_500_000).refine((value) => /^data:image\/(?:png|jpeg|webp);base64,/.test(value), '图片存储格式无效');
 
+export const connectionResultSchema = z.object({
+  ok: z.literal(true),
+  provider,
+  model: z.string().trim().min(1).max(160),
+  endpoint: z.url().max(2_048),
+  latencyMs: z.number().int().positive().max(300_000),
+  checkedAt: z.string().datetime(),
+  note: z.string().trim().min(1).max(4_000),
+  capabilities: z.object({
+    transport: z.literal(true),
+    vision: z.literal(true),
+    structuredOutput: z.literal(true),
+    structuredMode: z.enum(['native-schema', 'json-object']),
+  }).strict(),
+}).strict();
+
 export const figureReportSchema = figureModelOutputSchema.extend({
   meta: z.object({
     provider,

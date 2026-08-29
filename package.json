@@ -10,16 +10,18 @@
     "predev": "npm run check:node",
     "dev": "vinext dev",
     "prebuild": "npm run check:node",
-    "build": "node scripts/build-production.mjs",
-    "prestart": "npm run check:node && node scripts/check-build-freshness.mjs",
-    "start": "vinext start --hostname 127.0.0.1",
+    "build": "AI4FIGURE_EXPECTED_PARENT_PID=${AI4FIGURE_EXPECTED_PARENT_PID:-$PPID} exec node scripts/build-production.mjs",
+    "prestart": "npm run check:node",
+    "start": "AI4FIGURE_EXPECTED_PARENT_PID=${AI4FIGURE_EXPECTED_PARENT_PID:-$PPID} exec node scripts/start-production.mjs --hostname 127.0.0.1",
     "lint": "eslint . --ignore-pattern dist --ignore-pattern .next --ignore-pattern coverage",
     "typecheck": "tsc --noEmit --incremental false",
     "test": "vitest run",
-    "check": "npm run lint && npm run typecheck && npm test && npm run build"
+    "check": "export AI4FIGURE_EXPECTED_PARENT_PID=${AI4FIGURE_EXPECTED_PARENT_PID:-$PPID}; npm run lint && npm run typecheck && npm test && npm run build"
   },
   "dependencies": {
+    "@cf-wasm/photon": "0.4.0",
     "@cloudflare/vite-plugin": "1.54.2",
+    "@next/env": "16.3.3",
     "@openai/sites-vite-plugin": "^0.2.0",
     "@tailwindcss/postcss": "4.3.3",
     "@vitejs/plugin-react": "6.1.1",

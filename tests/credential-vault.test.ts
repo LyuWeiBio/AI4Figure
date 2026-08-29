@@ -330,7 +330,7 @@ describe('credential vault persistence', () => {
     expect(restored.notice).toMatch(/超限.*全部记录已保留/);
   });
 
-  it('preserves the v1 source when the existing current session is corrupt', async () => {
+  it('preserves the v1 source while sanitizing a corrupt current session', async () => {
     const { sessionStorage, localStorage } = installStorage();
     const legacy = credential('remembered', 'legacy');
     sessionStorage.setItem('ai4figure-credential-profiles-v2', '{broken');
@@ -340,7 +340,8 @@ describe('credential vault persistence', () => {
     const restored = await loadCredentialVault();
     expect(restored.credentials).toEqual([]);
     expect(localStorage.getItem('figure-review-model-vault-v1')).toContain(legacy.apiKey);
-    expect(sessionStorage.getItem('ai4figure-credential-profiles-v2')).toBe('{broken');
+    expect(sessionStorage.getItem('ai4figure-credential-profiles-v2')).toBe('[]');
+    expect(restored.notice).toMatch(/无效的会话凭据数据/);
   });
 
   it('does not consume a v1 key blocked by a per-ID deletion barrier', async () => {
@@ -895,6 +896,47 @@ describe('credential vault persistence', () => {
     tabASession.clear();
     const final = await loadCredentialVault();
     expect(final.credentials).toEqual([remembered]);
+  });
+
+  it('rotates durable authority when a cloned tab updates the same session credential', async () => {
+    const { localStorage } = installStorage();
+    const tabASession = new MemoryStorage();
+    const tabBSession = new MemoryStorage();
+    vi.stubGlobal('window', { sessionStorage: tabASession, localStorage });
+    const original = credential('session', 'credential-1');
+    const initial = await saveCredentialVault([original], original.id, 0);
+    for (const [key, value] of tabASession.values) tabBSession.values.set(key, value);
+
+    vi.stubGlobal('window', { sessionStorage: tabBSession, localStorage });
+    const updated = {
+      ...original,
+      apiKey: 'sk-updated-session-secret-12345678',
+      keyHint: '•••• 5678',
+      updatedAt: '2026-01-02T00:00:00.000Z',
+    };
+    const committed = await saveCredentialVault([updated], updated.id, initial.revision);
+    expect(committed.revision).toBeGreaterThan(initial.revision);
+    expect((await loadCredentialVault()).credentials).toEqual([updated]);
+
+    vi.stubGlobal('window', { sessionStorage: tabASession, localStorage });
+    const reconciled = await loadCredentialVault();
+    expect(reconciled.credentials).toEqual([]);
+    expect(reconciled.notice).toMatch(/另一标签页已更新/);
+    expect([...tabASession.values.values()].join(' ')).not.toContain(original.apiKey);
+  });
+
+  it('removes orphan session secrets that cannot be represented in the UI', async () => {
+    const { sessionStorage } = installStorage();
+    markSessionAsNative(sessionStorage);
+    sessionStorage.setItem('ai4figure-credential-profiles-v2', '[]');
+    sessionStorage.setItem('ai4figure-credential-secrets-v2', JSON.stringify([
+      { credentialId: 'orphan', apiKey: 'sk-orphan-plaintext-secret-12345678' },
+    ]));
+
+    const restored = await loadCredentialVault();
+    expect(restored.credentials).toEqual([]);
+    expect(restored.notice).toMatch(/孤立密钥/);
+    expect([...sessionStorage.values.values()].join(' ')).not.toContain('sk-orphan-plaintext-secret');
   });
 
   it('does not revive a stale session key when a remembered version was created and deleted between reconciliations', async () => {

@@ -1,3 +1,5 @@
+import { PhotonImage } from '@cf-wasm/photon';
+
 export type SupportedImageMime = 'image/png' | 'image/jpeg' | 'image/webp';
 
 export type ValidatedImage = {
@@ -31,52 +33,178 @@ function uint32be(bytes: Uint8Array, offset: number) {
   return bytes[offset] * 16_777_216 + bytes[offset + 1] * 65_536 + bytes[offset + 2] * 256 + bytes[offset + 3];
 }
 
-function jpegDimensions(bytes: Uint8Array): { width: number; height: number } | null {
-  if (bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
-  let offset = 2;
-  while (offset + 9 < bytes.length) {
-    if (bytes[offset] !== 0xff) {
-      offset += 1;
-      continue;
+function uint32le(bytes: Uint8Array, offset: number) {
+  return bytes[offset] + bytes[offset + 1] * 256 + bytes[offset + 2] * 65_536 + bytes[offset + 3] * 16_777_216;
+}
+
+const CRC32_TABLE = Uint32Array.from({ length: 256 }, (_, value) => {
+  let crc = value;
+  for (let bit = 0; bit < 8; bit += 1) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+  return crc >>> 0;
+});
+
+function crc32(bytes: Uint8Array, start: number, end: number) {
+  let crc = 0xffffffff;
+  for (let index = start; index < end; index += 1) crc = CRC32_TABLE[(crc ^ bytes[index]) & 0xff] ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (bytes.length < 45 || !signature.every((value, index) => bytes[index] === value)) return null;
+  let offset = 8;
+  let dimensions: { width: number; height: number } | null = null;
+  let sawImageData = false;
+  let chunkIndex = 0;
+  while (offset + 12 <= bytes.length) {
+    const length = uint32be(bytes, offset);
+    const typeOffset = offset + 4;
+    const dataOffset = offset + 8;
+    const dataEnd = dataOffset + length;
+    if (!Number.isSafeInteger(dataEnd) || dataEnd + 4 > bytes.length) return null;
+    const type = String.fromCharCode(bytes[typeOffset], bytes[typeOffset + 1], bytes[typeOffset + 2], bytes[typeOffset + 3]);
+    if (uint32be(bytes, dataEnd) !== crc32(bytes, typeOffset, dataEnd)) return null;
+    if (chunkIndex === 0) {
+      if (type !== 'IHDR' || length !== 13) return null;
+      const width = uint32be(bytes, dataOffset);
+      const height = uint32be(bytes, dataOffset + 4);
+      const bitDepth = bytes[dataOffset + 8];
+      const colorType = bytes[dataOffset + 9];
+      const validDepths: Record<number, readonly number[]> = {
+        0: [1, 2, 4, 8, 16],
+        2: [8, 16],
+        3: [1, 2, 4, 8],
+        4: [8, 16],
+        6: [8, 16],
+      };
+      if (!width || !height
+        || !validDepths[colorType]?.includes(bitDepth)
+        || bytes[dataOffset + 10] !== 0
+        || bytes[dataOffset + 11] !== 0
+        || (bytes[dataOffset + 12] !== 0 && bytes[dataOffset + 12] !== 1)) return null;
+      dimensions = { width, height };
+    } else if (type === 'IHDR') {
+      return null;
     }
-    const marker = bytes[offset + 1];
-    offset += 2;
-    if (marker === 0xd8 || marker === 0xd9) continue;
-    if (marker === 0xda) break;
-    if (offset + 2 > bytes.length) break;
-    const length = uint16be(bytes, offset);
-    if (length < 2 || offset + length > bytes.length) break;
-    if ((marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) || (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf)) {
-      return { height: uint16be(bytes, offset + 3), width: uint16be(bytes, offset + 5) };
-    }
-    offset += length;
+    if (type === 'IDAT') sawImageData = sawImageData || length > 0;
+    offset = dataEnd + 4;
+    chunkIndex += 1;
+    if (type === 'IEND') return length === 0 && sawImageData && offset === bytes.length ? dimensions : null;
   }
   return null;
 }
 
-function imageDimensions(mimeType: SupportedImageMime, bytes: Uint8Array) {
-  if (mimeType === 'image/png') {
-    const valid = bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
-    return valid && bytes.length >= 24 ? { width: uint32be(bytes, 16), height: uint32be(bytes, 20) } : null;
+function jpegDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.length < 16
+    || bytes[0] !== 0xff || bytes[1] !== 0xd8
+    || bytes[bytes.length - 2] !== 0xff || bytes[bytes.length - 1] !== 0xd9) return null;
+  let offset = 2;
+  let dimensions: { width: number; height: number } | null = null;
+  let sawScan = false;
+  while (offset + 4 <= bytes.length - 2) {
+    if (bytes[offset] !== 0xff) {
+      return null;
+    }
+    while (offset < bytes.length - 2 && bytes[offset] === 0xff) offset += 1;
+    const marker = bytes[offset];
+    offset += 1;
+    if (marker === 0x00 || marker === 0xd9) return null;
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (offset + 2 > bytes.length - 2) return null;
+    const length = uint16be(bytes, offset);
+    if (length < 2 || offset + length > bytes.length - 2) return null;
+    if ((marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) || (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf)) {
+      if (length < 8) return null;
+      const height = uint16be(bytes, offset + 3);
+      const width = uint16be(bytes, offset + 5);
+      if (!width || !height || dimensions) return null;
+      dimensions = { width, height };
+    }
+    if (marker === 0xda) {
+      sawScan = true;
+      offset += length;
+      break;
+    }
+    offset += length;
   }
-  if (mimeType === 'image/jpeg') return jpegDimensions(bytes);
+  return sawScan && dimensions && offset < bytes.length - 2 ? dimensions : null;
+}
 
+function webpDimensions(bytes: Uint8Array): { width: number; height: number } | null {
   const valid = bytes.length >= 30
     && String.fromCharCode(...bytes.slice(0, 4)) === 'RIFF'
-    && String.fromCharCode(...bytes.slice(8, 12)) === 'WEBP';
+    && String.fromCharCode(...bytes.slice(8, 12)) === 'WEBP'
+    && uint32le(bytes, 4) + 8 === bytes.length;
   if (!valid) return null;
-  const chunk = String.fromCharCode(...bytes.slice(12, 16));
-  if (chunk === 'VP8X') return { width: uint24le(bytes, 24) + 1, height: uint24le(bytes, 27) + 1 };
-  if (chunk === 'VP8 ' && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
-    return { width: uint16le(bytes, 26) & 0x3fff, height: uint16le(bytes, 28) & 0x3fff };
+  let offset = 12;
+  let canvas: { width: number; height: number } | null = null;
+  let frame: { width: number; height: number } | null = null;
+  let sawImagePayload = false;
+  let firstChunk = true;
+  while (offset + 8 <= bytes.length) {
+    const chunk = String.fromCharCode(...bytes.slice(offset, offset + 4));
+    const length = uint32le(bytes, offset + 4);
+    const dataOffset = offset + 8;
+    const dataEnd = dataOffset + length;
+    const paddedEnd = dataEnd + (length & 1);
+    if (!Number.isSafeInteger(dataEnd) || paddedEnd > bytes.length) return null;
+    if (length & 1 && bytes[dataEnd] !== 0) return null;
+    if (firstChunk && chunk !== 'VP8X' && chunk !== 'VP8 ' && chunk !== 'VP8L') return null;
+    if (chunk === 'VP8X') {
+      if (!firstChunk || length !== 10
+        || (bytes[dataOffset] & 0xc1) !== 0
+        || (bytes[dataOffset] & 0x02) !== 0
+        || bytes[dataOffset + 1] !== 0 || bytes[dataOffset + 2] !== 0 || bytes[dataOffset + 3] !== 0) return null;
+      canvas = { width: uint24le(bytes, dataOffset + 4) + 1, height: uint24le(bytes, dataOffset + 7) + 1 };
+    } else if (chunk === 'VP8 ') {
+      if (length < 10 || bytes[dataOffset + 3] !== 0x9d || bytes[dataOffset + 4] !== 0x01 || bytes[dataOffset + 5] !== 0x2a) return null;
+      const nextFrame = { width: uint16le(bytes, dataOffset + 6) & 0x3fff, height: uint16le(bytes, dataOffset + 8) & 0x3fff };
+      if (!nextFrame.width || !nextFrame.height || frame) return null;
+      frame = nextFrame;
+      sawImagePayload = true;
+    } else if (chunk === 'VP8L') {
+      if (length < 5 || bytes[dataOffset] !== 0x2f || (bytes[dataOffset + 4] & 0xe0) !== 0) return null;
+      const nextFrame = {
+        width: 1 + (((bytes[dataOffset + 2] & 0x3f) << 8) | bytes[dataOffset + 1]),
+        height: 1 + (((bytes[dataOffset + 2] & 0xc0) >> 6) | (bytes[dataOffset + 3] << 2) | ((bytes[dataOffset + 4] & 0x0f) << 10)),
+      };
+      if (frame) return null;
+      frame = nextFrame;
+      sawImagePayload = true;
+    } else if (chunk === 'ANMF') {
+      // Animated frame payloads contain a nested chunk stream. Reject them at
+      // this boundary rather than pretending a top-level length check proves
+      // that every nested image is decodable; the browser path re-encodes
+      // uploads to a static JPEG before they reach this parser.
+      return null;
+    }
+    offset = paddedEnd;
+    firstChunk = false;
   }
-  if (chunk === 'VP8L' && bytes[20] === 0x2f) {
-    if ((bytes[24] & 0xe0) !== 0) return null;
-    const width = 1 + (((bytes[22] & 0x3f) << 8) | bytes[21]);
-    const height = 1 + (((bytes[22] & 0xc0) >> 6) | (bytes[23] << 2) | ((bytes[24] & 0x0f) << 10));
-    return { width, height };
+  if (offset !== bytes.length || !frame || !sawImagePayload) return null;
+  if (canvas && (canvas.width !== frame.width || canvas.height !== frame.height)) return null;
+  return canvas || frame;
+}
+
+function imageDimensions(mimeType: SupportedImageMime, bytes: Uint8Array) {
+  if (mimeType === 'image/png') return pngDimensions(bytes);
+  if (mimeType === 'image/jpeg') return jpegDimensions(bytes);
+  return webpDimensions(bytes);
+}
+
+function decodedImageDimensions(bytes: Uint8Array) {
+  let image: PhotonImage | undefined;
+  try {
+    // Header/container checks bound memory before the WASM codec runs. Creating
+    // a PhotonImage forces the compressed payload to decode, so a forged but
+    // well-shaped IDAT, JPEG scan, or VP8 bitstream cannot reach a provider.
+    image = PhotonImage.new_from_byteslice(bytes);
+    return { width: image.get_width(), height: image.get_height() };
+  } catch {
+    return null;
+  } finally {
+    image?.free();
   }
-  return null;
 }
 
 export function parseImageDataUrl(value: string, options?: { maxBytes?: number; maxPixels?: number; maxSide?: number }): ValidatedImage {
@@ -92,18 +220,26 @@ export function parseImageDataUrl(value: string, options?: { maxBytes?: number; 
   const maxBytes = options?.maxBytes ?? 4_800_000;
   if (decodedBytes > maxBytes) throw new ImageInputError('图片处理后仍然过大，请上传更小的截图。', 413, 'IMAGE_TOO_LARGE');
 
-  const prefixLength = Math.min(base64.length, 1_400_000);
-  const alignedLength = prefixLength - (prefixLength % 4);
-  const prefix = atob(base64.slice(0, alignedLength));
-  const bytes = Uint8Array.from(prefix, (character) => character.charCodeAt(0));
+  const decoded = atob(base64);
+  const bytes = Uint8Array.from(decoded, (character) => character.charCodeAt(0));
+  if (bytes.length !== decodedBytes) throw new ImageInputError('图片编码长度无效，请重新导出截图。');
   const dimensions = imageDimensions(mimeType, bytes);
   if (!dimensions || !dimensions.width || !dimensions.height) {
     throw new ImageInputError('无法读取图片尺寸或图片内容与声明格式不一致，请重新导出。');
   }
   const maxSide = options?.maxSide ?? 6_000;
-  const maxPixels = options?.maxPixels ?? 20_000_000;
+  // The decoder materializes RGBA pixels. Keep the default safely below the
+  // 128 MiB class of Worker memory ceilings; the browser pipeline already
+  // downsamples normal uploads to at most 2800 px on the longest side.
+  const maxPixels = options?.maxPixels ?? 12_000_000;
   if (dimensions.width > maxSide || dimensions.height > maxSide || dimensions.width * dimensions.height > maxPixels) {
     throw new ImageInputError('图片像素尺寸过大，请先缩小后重试。', 413, 'IMAGE_DIMENSIONS_TOO_LARGE');
   }
-  return { mimeType, base64, dataUrl: value, decodedBytes, ...dimensions };
+  const decodedDimensions = decodedImageDimensions(bytes);
+  if (!decodedDimensions
+    || decodedDimensions.width !== dimensions.width
+    || decodedDimensions.height !== dimensions.height) {
+    throw new ImageInputError('图片压缩数据损坏或尺寸信息不一致，请重新导出。', 400, 'IMAGE_DECODE_FAILED');
+  }
+  return { mimeType, base64, dataUrl: value, decodedBytes, ...decodedDimensions };
 }

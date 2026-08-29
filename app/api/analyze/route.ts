@@ -1,4 +1,5 @@
 import { CONTEXT_SAFETY_TOKENS, parseCredential } from '@/lib/server/credential-input';
+import { failureForNoSuccessfulAnalysis } from '@/lib/server/analysis-settlement';
 import { ImageInputError, parseImageDataUrl, type ValidatedImage } from '@/lib/server/image-data';
 import { callProvider, ProviderRequestError, type ProviderCredential } from '@/lib/server/provider-client';
 import { normalizeComparison, normalizeReport } from '@/lib/server/report-normalize';
@@ -145,12 +146,6 @@ function errorProblem(error: unknown, requestId: string, phase: string) {
   };
 }
 
-function bestFailure(failures: PromiseRejectedResult[]) {
-  return failures.map((failure) => failure.reason).find((error) => error instanceof ProviderRequestError && error.status < 500)
-    || failures[0]?.reason
-    || new Error('所有模型都未能完成分析。');
-}
-
 export async function POST(request: Request) {
   const context = createRequestContext(request, TOTAL_DEADLINE_MS);
   const contentType = request.headers.get('content-type') || '';
@@ -287,7 +282,13 @@ export async function POST(request: Request) {
 
       const successes = settled.filter((entry): entry is PromiseFulfilledResult<{ credential: ProviderCredential; report: FigureReport }> => entry.status === 'fulfilled').map((entry) => entry.value);
       const failures = settled.filter((entry): entry is PromiseRejectedResult => entry.status === 'rejected');
-      if (!successes.length) throw bestFailure(failures);
+      // A request-level deadline describes the outcome the caller actually
+      // experienced. Do not let an earlier deterministic provider failure
+      // (for example one fast 401) hide the fact that the remaining calls
+      // consumed the entire request budget before settling.
+      if (!successes.length) {
+        throw failureForNoSuccessfulAnalysis(failures.map((failure) => failure.reason), abortReason);
+      }
       const warnings = failures.map((failure, index) => {
         const failedCredential = parsed.credentials[settled.findIndex((entry) => entry === failure)];
         const reason = failure.reason instanceof Error ? failure.reason.message : '未知错误';

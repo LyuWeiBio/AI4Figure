@@ -18,8 +18,7 @@ const sourceInputs = [
   'tsconfig.json',
   'package.json',
   'package-lock.json',
-  'scripts/build-production.mjs',
-  'scripts/build-fingerprint.mjs',
+  'scripts',
 ];
 
 function collect(path, excluded = new Set()) {

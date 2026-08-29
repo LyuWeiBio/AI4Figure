@@ -1373,23 +1373,43 @@ async function loadCredentialVaultInternal(operationGeneration: number): Promise
   const rawBlockedAuthorizations = sessionAvailable ? parseJson(SESSION_BLOCKED_AUTHORIZATIONS_KEY, window.sessionStorage) : { value: [], corrupt: false };
   const sessionBlockedAuthorizations = blockedSessionAuthorizations(rawBlockedAuthorizations.value);
   const sessionCredentials = validCredentials(merge(sessionProfiles.value, sessionSecrets.value), 'session');
-  if (sessionProfiles.corrupt || sessionSecrets.corrupt || rawBlockedAuthorizations.corrupt) notices.push('部分会话模型配置已损坏并被忽略，可使用“清除所有密钥”重置。');
-
-  const sessionOnlyCredentials = authorizedSessionCredentials(persistent.vault, sessionCredentials, sessionBlockedAuthorizations);
-  if (sessionOnlyCredentials.length !== sessionCredentials.length) {
-    const before = snapshot(window.sessionStorage, [SESSION_PROFILES_KEY, SESSION_SECRETS_KEY, SESSION_BLOCKED_AUTHORIZATIONS_KEY]);
+  let sessionOnlyCredentials = authorizedSessionCredentials(persistent.vault, sessionCredentials, sessionBlockedAuthorizations);
+  const filteredByAuthority = sessionOnlyCredentials.length !== sessionCredentials.length;
+  const canonicalProfiles = profiles(sessionOnlyCredentials);
+  const canonicalSecrets = secrets(sessionOnlyCredentials);
+  const canonicalAuthorizations = sessionOnlyCredentials.flatMap((credential) => {
+    const barrier = sessionBarrierToken(persistent.vault, credential.id);
+    return barrier ? [{ id: credential.id, signature: blockedSessionSignature(credential), barrier }] : [];
+  });
+  const sessionStorageNeedsRepair = sessionAvailable && (
+    sessionProfiles.corrupt
+    || sessionSecrets.corrupt
+    || rawBlockedAuthorizations.corrupt
+    || JSON.stringify(sessionProfiles.value) !== JSON.stringify(canonicalProfiles)
+    || JSON.stringify(sessionSecrets.value) !== JSON.stringify(canonicalSecrets)
+    || JSON.stringify(rawBlockedAuthorizations.value) !== JSON.stringify(canonicalAuthorizations)
+  );
+  if (sessionStorageNeedsRepair) {
     try {
-      window.sessionStorage.setItem(SESSION_PROFILES_KEY, JSON.stringify(profiles(sessionOnlyCredentials)));
-      window.sessionStorage.setItem(SESSION_SECRETS_KEY, JSON.stringify(secrets(sessionOnlyCredentials)));
-      window.sessionStorage.setItem(SESSION_BLOCKED_AUTHORIZATIONS_KEY, JSON.stringify(sessionOnlyCredentials
-        .flatMap((credential) => {
-          const barrier = sessionBarrierToken(persistent.vault, credential.id);
-          return barrier ? [{ id: credential.id, signature: blockedSessionSignature(credential), barrier }] : [];
-        })));
+      window.sessionStorage.setItem(SESSION_PROFILES_KEY, JSON.stringify(canonicalProfiles));
+      window.sessionStorage.setItem(SESSION_SECRETS_KEY, JSON.stringify(canonicalSecrets));
+      window.sessionStorage.setItem(SESSION_BLOCKED_AUTHORIZATIONS_KEY, JSON.stringify(canonicalAuthorizations));
     } catch {
-      restore(window.sessionStorage, before);
+      // A partial rewrite could leave an invisible plaintext secret behind.
+      // Fail closed and remove the whole session vault instead of restoring
+      // malformed or unauthorized data.
+      sessionOnlyCredentials = [];
+      for (const key of SESSION_KEYS) {
+        try { window.sessionStorage.removeItem(key); }
+        catch { /* storage remains unreadable; no session credential is returned */ }
+      }
+      notices.push('会话模型配置需要安全清理，但浏览器拒绝写入；当前会话凭据已停用，请使用“清除所有密钥”重置。');
     }
-    notices.push('另一标签页已更新或删除同一模型配置；当前页已采用 revision 化的权威记录，未恢复旧会话密钥。');
+    if (sessionOnlyCredentials.length || canonicalProfiles.length === 0) {
+      notices.push(filteredByAuthority
+        ? '另一标签页已更新或删除同一模型配置；当前页已采用 revision 化的权威记录，未恢复旧会话密钥。'
+        : '检测到不可见、重复或无效的会话凭据数据；已只保留规范化后的可见配置并清理孤立密钥。');
+    }
   }
   const effectiveVault = persistent.vault;
   assertOperationCurrent(operationGeneration);
@@ -1490,6 +1510,7 @@ async function saveCredentialVaultInternal(
     const nextRevision = persistentBefore.vault.revision + 1;
     const nextSessionBarriers = new Map(persistentBefore.vault.sessionBarriers
       .map((barrier) => [barrier.id, barrier.token]));
+    const authorityById = new Map(authority.credentials.map((credential) => [credential.id, credential]));
     const nextCredentialIds = new Set(credentials.map((credential) => credential.id));
     for (const previous of authority.credentials) {
       if (!nextCredentialIds.has(previous.id)) nextSessionBarriers.set(previous.id, `revision:${nextRevision}`);
@@ -1497,7 +1518,10 @@ async function saveCredentialVaultInternal(
     for (const id of rememberedIds) nextSessionBarriers.delete(id);
     for (const credential of session) {
       const replacedRemembered = persistentBefore.vault.credentials.some((previous) => previous.id === credential.id);
-      if (replacedRemembered || nextSessionBarriers.has(credential.id)) {
+      const previous = authorityById.get(credential.id);
+      const contentChanged = Boolean(previous) && JSON.stringify(previous) !== JSON.stringify(credential);
+      const readdedBehindBarrier = !previous && nextSessionBarriers.has(credential.id);
+      if (replacedRemembered || contentChanged || readdedBehindBarrier) {
         nextSessionBarriers.set(credential.id, `session:${nextRevision}`);
       }
     }

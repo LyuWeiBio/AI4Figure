@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { commitCredentialVersioned, removeCredentialFromSnapshot, shouldApplyCredentialSnapshot } from '@/lib/client/credential-state';
+import { commitCredentialVersioned, normalizeCredentialSnapshotSelection, removeCredentialFromSnapshot, shouldApplyCredentialSnapshot } from '@/lib/client/credential-state';
 import type { ModelCredential } from '@/lib/types';
 
 function credential(overrides: Partial<ModelCredential> = {}): ModelCredential {
@@ -75,5 +75,15 @@ describe('targeted legacy deletion quarantine', () => {
       credentials: [kept],
       selectedId: kept.id,
     });
+  });
+
+  it('never leaves a missing-endpoint credential selected after reconciliation', () => {
+    const unusable = credential({ id: 'unusable', endpoint: null });
+    const usable = credential({ id: 'usable' });
+    expect(normalizeCredentialSnapshotSelection([unusable, usable], unusable.id)).toEqual({
+      credentials: [unusable, usable],
+      selectedId: usable.id,
+    });
+    expect(normalizeCredentialSnapshotSelection([unusable], unusable.id).selectedId).toBe('');
   });
 });

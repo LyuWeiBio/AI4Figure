@@ -1,7 +1,10 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { POST as analyze } from '@/app/api/analyze/route';
 import { POST as validateConnection } from '@/app/api/validate-connection/route';
 import * as visionProbe from '@/lib/server/vision-probe';
+import { failureForNoSuccessfulAnalysis } from '@/lib/server/analysis-settlement';
+import { ProviderRequestError } from '@/lib/server/provider-client';
+import { RequestAbortedError } from '@/lib/server/request-runtime';
 import type { AnalysisStreamEvent } from '@/lib/types';
 import { rawFigureReport, secondTinyPngBase64, tinyPngBase64 } from './fixtures';
 
@@ -9,9 +12,15 @@ const FIXED_PROBES = [
   { image: tinyPngBase64, answer: { top_left: 'red', bottom_right: 'blue', center_shape: 'triangle' } as const },
   { image: secondTinyPngBase64, answer: { top_left: 'green', bottom_right: 'yellow', center_shape: 'circle' } as const },
 ];
+let clientSequence = 1;
+
+beforeEach(() => {
+  vi.stubEnv('TRUST_CF_CONNECTING_IP', 'true');
+});
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   vi.useRealTimers();
 });
@@ -31,9 +40,10 @@ function requestCredential(model = 'gpt-5.6-terra') {
 }
 
 function jsonRequest(path: string, body: unknown) {
+  const clientIp = `198.51.100.${clientSequence++}`;
   return new Request(`http://local.test${path}`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-request-id': crypto.randomUUID(), 'sec-fetch-site': 'same-origin' },
+    headers: { 'content-type': 'application/json', 'x-request-id': crypto.randomUUID(), 'sec-fetch-site': 'same-origin', 'cf-connecting-ip': clientIp },
     body: JSON.stringify(body),
   });
 }
@@ -47,6 +57,37 @@ function probeAnswerFromRequest(init?: RequestInit) {
     return probe.answer;
   });
   return { images: answers };
+}
+
+function corruptButCompletePngBase64() {
+  const crc32 = (bytes: Buffer) => {
+    let crc = 0xffffffff;
+    for (const byte of bytes) {
+      crc ^= byte;
+      for (let bit = 0; bit < 8; bit += 1) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type: string, data: Buffer) => {
+    const output = Buffer.alloc(12 + data.length);
+    const typeBytes = Buffer.from(type);
+    output.writeUInt32BE(data.length);
+    output.set(typeBytes, 4);
+    output.set(data, 8);
+    output.writeUInt32BE(crc32(Buffer.concat([typeBytes, data])), 8 + data.length);
+    return output;
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(1, 0);
+  header.writeUInt32BE(1, 4);
+  header[8] = 8;
+  header[9] = 6;
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', header),
+    chunk('IDAT', Buffer.from([0])),
+    chunk('IEND', Buffer.alloc(0)),
+  ]).toString('base64');
 }
 
 describe('connection validation route', () => {
@@ -115,6 +156,13 @@ describe('connection validation route', () => {
 });
 
 describe('analysis route orchestration', () => {
+  it('reports the global deadline instead of an earlier fast provider 4xx after all calls settle', () => {
+    const fastUnauthorized = new ProviderRequestError('unauthorized', 401, 'PROVIDER_HTTP_ERROR', false);
+    const deadline = new RequestAbortedError('deadline');
+    expect(failureForNoSuccessfulAnalysis([fastUnauthorized, deadline], deadline)).toBe(deadline);
+    expect(failureForNoSuccessfulAnalysis([fastUnauthorized], undefined)).toBe(fastUnauthorized);
+  });
+
   it('rejects an unknown task instead of silently running a paid analysis', async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
@@ -125,6 +173,34 @@ describe('analysis route orchestration', () => {
     }));
     expect(response.status).toBe(400);
     await expect(response.json()).resolves.toMatchObject({ code: 'INPUT_INVALID' });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('rejects truncated image containers before any paid provider request', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const truncatedPng = Buffer.alloc(24);
+    truncatedPng.set([0x89, 0x50, 0x4e, 0x47]);
+    truncatedPng.writeUInt32BE(64, 16);
+    truncatedPng.writeUInt32BE(64, 20);
+    const response = await analyze(jsonRequest('/api/analyze', {
+      credentials: [requestCredential()],
+      image: `data:image/png;base64,${truncatedPng.toString('base64')}`,
+    }));
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toMatchObject({ code: 'IMAGE_INVALID' });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('fully decodes image payloads before any paid provider request', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const response = await analyze(jsonRequest('/api/analyze', {
+      credentials: [requestCredential()],
+      image: `data:image/png;base64,${corruptButCompletePngBase64()}`,
+    }));
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toMatchObject({ code: 'IMAGE_DECODE_FAILED' });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -196,7 +272,7 @@ describe('analysis route orchestration', () => {
     const pending = controllers.map((controller, index) => {
       const request = new Request('http://local.test/api/analyze', {
         method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-request-id': `slow-upload-${index}`, 'sec-fetch-site': 'same-origin' },
+        headers: { 'content-type': 'application/json', 'x-request-id': `slow-upload-${index}`, 'sec-fetch-site': 'same-origin', 'cf-connecting-ip': `203.0.113.${index + 1}` },
         body: new ReadableStream<Uint8Array>({ start() {} }),
         signal: controller.signal,
         duplex: 'half',

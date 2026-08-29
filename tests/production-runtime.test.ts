@@ -1,0 +1,118 @@
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { spawn, spawnSync } from 'node:child_process';
+import { afterEach, describe, expect, it } from 'vitest';
+
+const temporaryRoots: string[] = [];
+
+afterEach(() => {
+  for (const root of temporaryRoots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function root() {
+  const value = mkdtempSync(join(tmpdir(), 'ai4figure-production-test-'));
+  temporaryRoots.push(value);
+  return value;
+}
+
+function alive(pid: number) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 3_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error('等待子进程状态变化超时。');
+}
+
+describe('local production runtime', () => {
+  it('loads production dotenv files with Next-compatible priority', () => {
+    const projectRoot = root();
+    writeFileSync(join(projectRoot, '.env'), 'AI4FIGURE_TEST_LAYER=base\n');
+    writeFileSync(join(projectRoot, '.env.production'), 'AI4FIGURE_TEST_LAYER=production\n');
+    writeFileSync(join(projectRoot, '.env.local'), 'AI4FIGURE_TEST_LAYER=local\n');
+    writeFileSync(join(projectRoot, '.env.production.local'), 'AI4FIGURE_TEST_LAYER=production-local\nAI4FIGURE_TEST_EXPORTED=file\n');
+    const moduleUrl = pathToFileURL(join(process.cwd(), 'scripts', 'production-environment.mjs')).href;
+    const source = `
+      const { loadProductionEnvironment } = await import(process.argv[1]);
+      loadProductionEnvironment(process.argv[2]);
+      process.stdout.write(JSON.stringify({ layer: process.env.AI4FIGURE_TEST_LAYER, exported: process.env.AI4FIGURE_TEST_EXPORTED }));
+    `;
+    const environment: NodeJS.ProcessEnv = { ...process.env, AI4FIGURE_TEST_EXPORTED: 'process' };
+    delete environment.AI4FIGURE_TEST_LAYER;
+    const result = spawnSync(process.execPath, ['--input-type=module', '--eval', source, moduleUrl, projectRoot], {
+      cwd: process.cwd(),
+      encoding: 'utf8',
+      env: environment,
+    });
+
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ layer: 'production-local', exported: 'process' });
+  });
+
+  it('detects loss of an ancestor even while the direct parent remains alive', async () => {
+    const projectRoot = root();
+    const marker = join(projectRoot, 'parent-lost');
+    const moduleUrl = pathToFileURL(join(process.cwd(), 'scripts', 'parent-lifecycle.mjs')).href;
+    const childSource = `
+      const { writeFileSync } = await import('node:fs');
+      const { monitorParentLifecycle } = await import(process.argv[1]);
+      monitorParentLifecycle(() => {
+        writeFileSync(process.argv[2], 'lost');
+        process.exit(42);
+      }, 100);
+      process.stdout.write('watched:' + process.pid + '\\n');
+      setInterval(() => {}, 1000);
+    `;
+    const parentSource = `
+      const { spawn } = await import('node:child_process');
+      const child = spawn(process.execPath, ['--input-type=module', '--eval', process.argv[1], process.argv[2], process.argv[3]], { stdio: ['ignore', 'inherit', 'inherit'] });
+      process.stdout.write('parent:' + process.pid + ' child:' + child.pid + '\\n');
+      setInterval(() => {}, 1000);
+    `;
+    const grandparentSource = `
+      const { spawn } = await import('node:child_process');
+      const child = spawn(process.execPath, ['--input-type=module', '--eval', process.argv[1], process.argv[2], process.argv[3], process.argv[4]], { stdio: ['ignore', 'inherit', 'inherit'] });
+      process.stdout.write('grandparent:' + process.pid + ' parent:' + child.pid + '\\n');
+      setInterval(() => {}, 1000);
+    `;
+    const grandparent = spawn(process.execPath, [
+      '--input-type=module',
+      '--eval', grandparentSource,
+      parentSource,
+      childSource,
+      moduleUrl,
+      marker,
+    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let output = '';
+    let parentPid = 0;
+    let watchedPid = 0;
+    grandparent.stdout.on('data', (chunk) => {
+      output += chunk;
+      parentPid ||= Number(output.match(/grandparent:\d+ parent:(\d+)/)?.[1] || 0);
+      watchedPid ||= Number(output.match(/watched:(\d+)/)?.[1] || 0);
+    });
+
+    try {
+      await waitUntil(() => parentPid > 0 && watchedPid > 0);
+      grandparent.kill('SIGKILL');
+      await waitUntil(() => existsSync(marker));
+      expect(existsSync(marker)).toBe(true);
+      await waitUntil(() => !alive(watchedPid));
+    } finally {
+      if (alive(grandparent.pid!)) grandparent.kill('SIGKILL');
+      if (parentPid && alive(parentPid)) process.kill(parentPid, 'SIGKILL');
+      if (watchedPid && alive(watchedPid)) process.kill(watchedPid, 'SIGKILL');
+    }
+  }, 10_000);
+});

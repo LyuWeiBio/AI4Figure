@@ -16,17 +16,23 @@ export function shouldApplyCredentialSnapshot(
   return startedGeneration === currentGeneration && snapshotRevision >= currentRevision;
 }
 
+export function normalizeCredentialSnapshotSelection(credentials: ModelCredential[], selectedId: string) {
+  const usable = credentials.filter((credential) => Boolean(credential.endpoint));
+  return {
+    credentials,
+    selectedId: usable.some((credential) => credential.id === selectedId)
+      ? selectedId
+      : usable[0]?.id || '',
+  };
+}
+
 export function removeCredentialFromSnapshot(
   current: ModelCredential[],
   selectedId: string,
   deletedId: string,
 ) {
   const credentials = current.filter((credential) => credential.id !== deletedId);
-  const selectedStillUsable = credentials.some((credential) => credential.id === selectedId && Boolean(credential.endpoint));
-  const nextSelectedId = selectedStillUsable
-    ? selectedId
-    : credentials.find((credential) => Boolean(credential.endpoint))?.id || '';
-  return { credentials, selectedId: nextSelectedId };
+  return normalizeCredentialSnapshotSelection(credentials, selectedId);
 }
 
 export function commitCredentialVersioned(

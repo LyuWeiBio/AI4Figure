@@ -3,8 +3,8 @@
 
 import { ChangeEvent, DragEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { PROVIDERS, resolveProviderEndpoint } from '@/lib/provider-config';
-import { ApiRequestError, consumeAnalysisStream, requestJson } from '@/lib/client/api';
-import { commitCredentialVersioned, removeCredentialFromSnapshot, shouldApplyCredentialSnapshot, type CommitResult } from '@/lib/client/credential-state';
+import { ApiRequestError, consumeAnalysisStream, requestConnectionValidation } from '@/lib/client/api';
+import { commitCredentialVersioned, normalizeCredentialSnapshotSelection, removeCredentialFromSnapshot, shouldApplyCredentialSnapshot, type CommitResult } from '@/lib/client/credential-state';
 import {
   CREDENTIAL_VAULT_BROADCAST_CHANNEL,
   CREDENTIAL_VAULT_LEGACY_CLEAR_KEY,
@@ -27,6 +27,7 @@ import {
   saveCredentialVault,
 } from '@/lib/client/credential-vault';
 import { inspectFigure, prepareFigure } from '@/lib/client/image-pipeline';
+import { createLatestOperationGate } from '@/lib/client/latest-operation';
 import { clearWorkspace, loadWorkspace, resetCorruptWorkspace, saveWorkspace, WORKSPACE_BROADCAST_CHANNEL, WorkspaceConflictError } from '@/lib/client/workspace-store';
 import type { AnalysisPhase, ComparisonWorkspace, Confidence, ConnectionResult, EvidenceSource, FigurePanel, FigureReport, ModelCredential, ProviderId, ReasoningEffort, ReportTab, WorkspaceRecord } from '@/lib/types';
 
@@ -50,7 +51,7 @@ const REASONING_OPTIONS: Array<{ value: ReasoningEffort; label: string }> = [
   { value: 'max', label: 'Max' },
 ];
 
-type CredentialDraft = Pick<ModelCredential, 'provider' | 'model' | 'endpoint' | 'apiKey' | 'reasoningEffort' | 'contextTokens' | 'maxOutputTokens'>;
+type CredentialDraft = Omit<Pick<ModelCredential, 'provider' | 'model' | 'endpoint' | 'apiKey' | 'reasoningEffort' | 'contextTokens' | 'maxOutputTokens'>, 'endpoint'> & { endpoint: string };
 type PendingWorkspaceWrite = { record: WorkspaceRecord | null; failureMessage: string; baseRevision: number | null };
 type WorkspaceConflictState = {
   localRecord: WorkspaceRecord | null;
@@ -242,12 +243,12 @@ function CredentialSettings({
 
   const draftSignature = (draft: CredentialDraft) => JSON.stringify(draft);
 
-  const requestConnectionTest = (draft: CredentialDraft, signal: AbortSignal) => requestJson<ConnectionResult>('/api/validate-connection', {
+  const requestConnectionTest = (draft: CredentialDraft, signal: AbortSignal) => requestConnectionValidation({
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(draft),
       signal,
-    });
+    }, draft);
 
   const testConnection = async () => {
     if (locked || !canUseCredentials()) {
@@ -488,6 +489,7 @@ function Intake({
   const [legend, setLegend] = useState('');
   const [reviewMode, setReviewMode] = useState(false);
   const [reviewIds, setReviewIds] = useState<string[]>([]);
+  const [selecting, setSelecting] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [phase, setPhase] = useState<AnalysisPhase>('queued');
@@ -496,11 +498,12 @@ function Intake({
   const inputRef = useRef<HTMLInputElement>(null);
   const requestRef = useRef<AbortController | null>(null);
   const generationRef = useRef(0);
-  const selectionGenerationRef = useRef(0);
+  const selectionGateRef = useRef(createLatestOperationGate());
 
   useEffect(() => {
+    const selectionGate = selectionGateRef.current;
     return () => {
-      selectionGenerationRef.current += 1;
+      selectionGate.invalidate();
       requestRef.current?.abort();
       if (previewUrl) URL.revokeObjectURL(previewUrl);
     };
@@ -524,26 +527,26 @@ function Intake({
 
   const acceptFile = async (file?: File) => {
     if (!file) return;
-    const generation = selectionGenerationRef.current + 1;
-    selectionGenerationRef.current = generation;
+    const generation = selectionGateRef.current.begin();
+    setSelecting(true);
+    setError('');
     try {
       await inspectFigure(file);
-      if (selectionGenerationRef.current !== generation) return;
-      setError('');
+      if (!selectionGateRef.current.isCurrent(generation)) return;
+      const nextPreviewUrl = URL.createObjectURL(file);
       if (previewUrl) URL.revokeObjectURL(previewUrl);
       setFigure(file);
-      setPreviewUrl(URL.createObjectURL(file));
+      setPreviewUrl(nextPreviewUrl);
     } catch (fileError) {
-      if (selectionGenerationRef.current !== generation) return;
-      if (previewUrl) URL.revokeObjectURL(previewUrl);
-      setFigure(null);
-      setPreviewUrl('');
+      if (!selectionGateRef.current.isCurrent(generation)) return;
       setError(fileError instanceof Error ? fileError.message : '无法读取这张图片。');
+    } finally {
+      if (selectionGateRef.current.finish(generation)) setSelecting(false);
     }
   };
 
   const handleSelect = (event: ChangeEvent<HTMLInputElement>) => { void acceptFile(event.target.files?.[0]); event.target.value = ''; };
-  const handleDrop = (event: DragEvent<HTMLDivElement>) => { event.preventDefault(); if (!analyzing) void acceptFile(event.dataTransfer.files?.[0]); };
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => { event.preventDefault(); if (!analyzing && !selecting) void acceptFile(event.dataTransfer.files?.[0]); };
 
   const cancelAnalysis = () => {
     requestRef.current?.abort();
@@ -552,6 +555,10 @@ function Intake({
 
   const analyze = async () => {
     if (!figure || !selectedCredential) return;
+    if (selectionGateRef.current.isPending()) {
+      setError('新 Figure 仍在检查中，请等待预览更新后再开始分析。');
+      return;
+    }
     if (!canUseCredentials()) {
       setError('正在安全核对模型配置，请稍候再发送分析请求。');
       return;
@@ -638,15 +645,15 @@ function Intake({
         <div className="eyebrow"><span>1</span> 参考图</div>
         <h1>拆解论文 Figure，整理复现步骤</h1>
         <p className="lede">上传参考图和 Figure legend，整理面板结构、数据需求、分析方法、绘图参数、代码框架和核查项。</p>
-        <div className={`dropzone ${previewUrl ? 'has-preview' : ''}`} onDrop={handleDrop} onDragOver={(event) => event.preventDefault()} aria-busy={analyzing}>
-          <input ref={inputRef} type="file" accept="image/png,image/jpeg,image/webp" onChange={handleSelect} disabled={analyzing} hidden />
+        <div className={`dropzone ${previewUrl ? 'has-preview' : ''}`} onDrop={handleDrop} onDragOver={(event) => event.preventDefault()} aria-busy={analyzing || selecting}>
+          <input ref={inputRef} type="file" accept="image/png,image/jpeg,image/webp" onChange={handleSelect} disabled={analyzing || selecting} hidden />
           {previewUrl ? (
             <>
               <img src={previewUrl} alt="已上传的 Figure 预览" />
-              <div className="file-strip"><span className="file-type">图</span><span><strong>{figure?.name}</strong><small>{figure ? `${(figure.size / 1024 / 1024).toFixed(2)} MB` : ''}</small></span><button type="button" disabled={analyzing} onClick={() => inputRef.current?.click()}>更换</button></div>
+              <div className="file-strip"><span className="file-type">图</span><span><strong>{figure?.name}</strong><small>{selecting ? '正在检查新图片…' : figure ? `${(figure.size / 1024 / 1024).toFixed(2)} MB` : ''}</small></span><button type="button" disabled={analyzing || selecting} onClick={() => inputRef.current?.click()}>更换</button></div>
             </>
           ) : (
-            <button className="dropzone-button" type="button" onClick={() => inputRef.current?.click()}><span className="upload-glyph">＋</span><strong>拖入 Figure 截图</strong><small>或点击选择文件</small><em>PNG、JPG、WEBP · 最大 15 MB</em></button>
+            <button className="dropzone-button" type="button" disabled={selecting} onClick={() => inputRef.current?.click()}><span className="upload-glyph">＋</span><strong>{selecting ? '正在检查 Figure…' : '拖入 Figure 截图'}</strong><small>或点击选择文件</small><em>PNG、JPG、WEBP · 最大 15 MB</em></button>
           )}
         </div>
       </div>
@@ -671,7 +678,7 @@ function Intake({
 
         <div className="evidence-key"><span><i className="dot visible" />截图可见</span><span><i className="dot explicit" />Legend 明示</span><span><i className="dot inferred" />模型推断</span><span><i className="dot pending" />待确认</span></div>
         {error && <div className="analysis-error" role="alert">{error}</div>}
-        <button className="analyze-button" type="button" disabled={!figure || !selectedCredential || analyzing || !credentialReady} onClick={analyze}><span>{analyzing ? `请求已发送，等待响应 · ${elapsedLabel}` : !credentialReady ? '正在核对模型配置' : reviewMode ? '开始多模型分析' : '生成分析报告'}</span>{analyzing && <i className="spinner" />}</button>
+        <button className="analyze-button" type="button" disabled={!figure || !selectedCredential || selecting || analyzing || !credentialReady} onClick={analyze}><span>{analyzing ? `请求已发送，等待响应 · ${elapsedLabel}` : selecting ? '正在检查新 Figure' : !credentialReady ? '正在核对模型配置' : reviewMode ? '开始多模型分析' : '生成分析报告'}</span>{(analyzing || selecting) && <i className="spinner" />}</button>
         {analyzing && <button className="cancel-analysis" type="button" onClick={cancelAnalysis}>取消分析</button>}
         {(analyzing || phaseMessage) && <div className="analysis-stage" role="status" aria-live="polite"><strong>{phase === 'synthesizing' ? '综合阶段' : phase === 'finalizing' ? '整理阶段' : phase === 'analyzing' ? '模型分析' : '准备阶段'}</strong><span>{phaseMessage}</span></div>}
         {analyzing && <div className="progress-track" role="progressbar" aria-label="分析正在进行"><span /></div>}
@@ -763,7 +770,7 @@ function ReproductionReview({
   };
 
   const compare = async () => {
-    if (!value.candidateImage || !credential || !referenceImage) return;
+    if (!value.candidateImage || !credential?.endpoint || !referenceImage) return;
     if (!canUseCredentials()) {
       setError('正在安全核对模型配置，请稍候再发送图像对照请求。');
       return;
@@ -815,9 +822,9 @@ function ReproductionReview({
         <article className={!value.candidateImage ? 'empty' : ''}><header><span>复现图</span><strong>{value.candidateName || '当前版本'}</strong></header>{value.candidateImage ? <img src={value.candidateImage} alt="待比对的复现 Figure" /> : <button type="button" disabled={preparing || loading} onClick={() => inputRef.current?.click()}><b>＋</b><span>{preparing ? '正在处理图片…' : '上传复现图'}</span><small>PNG、JPG、WEBP</small></button>}<input ref={inputRef} type="file" accept="image/png,image/jpeg,image/webp" disabled={preparing || loading} hidden onChange={(event) => { void chooseCandidate(event.target.files?.[0]); event.target.value = ''; }} />{value.candidateImage && <button className="replace-candidate" type="button" disabled={preparing || loading} onClick={() => inputRef.current?.click()}>更换图片</button>}</article>
       </div>
       {error && <div className="analysis-error" role="alert">{error}</div>}
-      {!credential && <div className="analysis-error" role="alert">生成本报告时使用的模型配置已删除或会话密钥已过期。请返回首页重新添加后再分析。</div>}
+      {!credential?.endpoint && <div className="analysis-error" role="alert">生成本报告时使用的模型配置已删除、会话密钥已过期，或端点需要修复。请打开模型设置修复后再对照。</div>}
       {phaseMessage && <div className="analysis-stage" role="status" aria-live="polite"><span>{phaseMessage}</span></div>}
-      <div className="compare-actions"><button className="compare-button" type="button" disabled={!value.candidateImage || loading || preparing || !credential || !credentialReady} onClick={compare}>{loading ? <><i className="spinner" /> 正在比较两张图片…</> : !credentialReady ? '正在核对模型配置' : '开始对照'}</button>{loading && <button className="cancel-analysis" type="button" onClick={cancel}>取消对照</button>}</div>
+      <div className="compare-actions"><button className="compare-button" type="button" disabled={!value.candidateImage || loading || preparing || !credential?.endpoint || !credentialReady} onClick={compare}>{loading ? <><i className="spinner" /> 正在比较两张图片…</> : !credentialReady ? '正在核对模型配置' : '开始对照'}</button>{loading && <button className="cancel-analysis" type="button" onClick={cancel}>取消对照</button>}</div>
 
       {value.comparison && <div className="comparison-results">
         <section className="score-hero"><div className="score-ring"><strong>{value.comparison.overall_score}</strong><span>/ 100</span></div><div><span>模型估计分</span><h2>视觉差异概览</h2><p>{value.comparison.summary} 该分数仅用于排列修改优先级，不是客观测量结果。</p></div></section>
@@ -1087,13 +1094,14 @@ export default function Home() {
         try {
           const restored = await loadCredentialVault();
           if (!shouldApplyCredentialSnapshot(recoveryGeneration, credentialLoadGenerationRef.current, restored.revision, vaultRevisionRef.current)) return false;
+          const normalized = normalizeCredentialSnapshotSelection(restored.credentials, restored.selectedId);
           vaultRevisionRef.current = restored.revision;
           credentialHydratedRef.current = true;
           setCredentialHydrated(true);
-          credentialsRef.current = restored.credentials;
-          selectedCredentialRef.current = restored.selectedId;
-          setCredentials(restored.credentials);
-          setSelectedCredential(restored.selectedId);
+          credentialsRef.current = normalized.credentials;
+          selectedCredentialRef.current = normalized.selectedId;
+          setCredentials(normalized.credentials);
+          setSelectedCredential(normalized.selectedId);
         } catch {
           if (recoveryGeneration !== credentialLoadGenerationRef.current) return false;
           credentialHydratedRef.current = false;
@@ -1161,13 +1169,14 @@ export default function Home() {
         try {
           const restored = await loadCredentialVault();
           if (!shouldApplyCredentialSnapshot(recoveryGeneration, credentialLoadGenerationRef.current, restored.revision, vaultRevisionRef.current)) return;
+          const normalized = normalizeCredentialSnapshotSelection(restored.credentials, restored.selectedId);
           vaultRevisionRef.current = restored.revision;
           credentialHydratedRef.current = true;
           setCredentialHydrated(true);
-          credentialsRef.current = restored.credentials;
-          selectedCredentialRef.current = restored.selectedId;
-          setCredentials(restored.credentials);
-          setSelectedCredential(restored.selectedId);
+          credentialsRef.current = normalized.credentials;
+          selectedCredentialRef.current = normalized.selectedId;
+          setCredentials(normalized.credentials);
+          setSelectedCredential(normalized.selectedId);
         } catch {
           if (recoveryGeneration !== credentialLoadGenerationRef.current) return;
           credentialHydratedRef.current = false;
@@ -1447,8 +1456,7 @@ export default function Home() {
           });
           return valid;
           }, []);
-          const usableRestored = restored.filter((item) => Boolean(item.endpoint));
-          const restoredSelection = usableRestored.some((item) => item.id === restoredVault.selectedId) ? restoredVault.selectedId : usableRestored[0]?.id || '';
+          const restoredSelection = normalizeCredentialSnapshotSelection(restored, restoredVault.selectedId).selectedId;
           const needsVaultUpdate = restoredSelection !== restoredVault.selectedId
             || restored.length !== restoredVault.credentials.length
             || restored.some((credential, index) => credentialFingerprint(credential) !== credentialFingerprint(restoredVault.credentials[index]));
@@ -1514,20 +1522,29 @@ export default function Home() {
       credentialHydratedRef.current = false;
       setCredentialHydrated(false);
       const generation = ++credentialLoadGenerationRef.current;
-      void loadCredentialVault().then((restored) => {
+      void loadCredentialVault().then(async (restored) => {
         if (!active || restored.revision < minimumRevision
           || !shouldApplyCredentialSnapshot(generation, credentialLoadGenerationRef.current, restored.revision, vaultRevisionRef.current)) return;
+        const normalized = normalizeCredentialSnapshotSelection(restored.credentials, restored.selectedId);
+        let resolvedRevision = restored.revision;
+        if (normalized.selectedId !== restored.selectedId) {
+          const version = await saveCredentialVault(normalized.credentials, normalized.selectedId, restored.revision);
+          resolvedRevision = version.revision;
+        }
+        if (!active || resolvedRevision < minimumRevision
+          || !shouldApplyCredentialSnapshot(generation, credentialLoadGenerationRef.current, resolvedRevision, vaultRevisionRef.current)) return;
         credentialHydratedRef.current = true;
         setCredentialHydrated(true);
-        if (restored.revision === vaultRevisionRef.current && sameVault(restored)) {
+        if (resolvedRevision === vaultRevisionRef.current
+          && sameVault({ ...restored, selectedId: normalized.selectedId, revision: resolvedRevision })) {
           if (!wasHydratedAtStart) setLoadError(restored.notice || '已重新核对本机模型配置，模型设置现已可用。');
           return;
         }
-        vaultRevisionRef.current = restored.revision;
-        credentialsRef.current = restored.credentials;
-        selectedCredentialRef.current = restored.selectedId;
-        setCredentials(restored.credentials);
-        setSelectedCredential(restored.selectedId);
+        vaultRevisionRef.current = resolvedRevision;
+        credentialsRef.current = normalized.credentials;
+        selectedCredentialRef.current = normalized.selectedId;
+        setCredentials(normalized.credentials);
+        setSelectedCredential(normalized.selectedId);
         setCredentialEpoch((current) => current + 1);
         setSettingsOpen(false);
         setLoadError(restored.notice || (announce ? '另一个标签页已更新模型配置；当前页面已同步，未恢复旧密钥。' : '已重新核对本机模型配置。'));
@@ -1737,6 +1754,7 @@ export default function Home() {
   }, [scheduleWorkspaceWrite]);
 
   const startNewAnalysis = useCallback(() => {
+    if (workspaceRef.current && !window.confirm('开始新分析会从本机工作区删除当前报告、参考图和复现图，且无法撤销。已导出的文件不会受影响。是否继续？')) return;
     workspaceMutationRef.current += 1;
     workspaceRef.current = null;
     setWorkspace(null);
@@ -1757,7 +1775,7 @@ export default function Home() {
   ) : null;
 
   if (workspace) {
-    return <>{loadError && <div className="global-alert" role="status">{loadError}</div>}{workspaceConflictNotice}<ReportWorkspace workspace={workspace} credential={credentials.find((item) => item.id === workspace.credentialId)} credentialReady={credentialHydrated} canUseCredentials={canUseCredentials} credentialEpoch={credentialEpoch} onWorkspaceChange={handleWorkspaceChange} onNew={startNewAnalysis} onSettings={openSettings} />{settings}</>;
+    return <>{loadError && <div className="global-alert" role="status">{loadError}</div>}{workspaceConflictNotice}<ReportWorkspace workspace={workspace} credential={credentials.find((item) => item.id === workspace.credentialId && Boolean(item.endpoint))} credentialReady={credentialHydrated} canUseCredentials={canUseCredentials} credentialEpoch={credentialEpoch} onWorkspaceChange={handleWorkspaceChange} onNew={startNewAnalysis} onSettings={openSettings} />{settings}</>;
   }
 
   return (
