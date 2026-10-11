@@ -4,17 +4,11 @@
 import { ChangeEvent, DragEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { PROVIDERS, resolveProviderEndpoint } from '@/lib/provider-config';
 import { ApiRequestError, consumeAnalysisStream, requestConnectionValidation } from '@/lib/client/api';
-import { commitCredentialVersioned, normalizeCredentialSnapshotSelection, removeCredentialFromSnapshot, shouldApplyCredentialSnapshot, type CommitResult } from '@/lib/client/credential-state';
+import { commitCredentialVersioned, normalizeCredentialSnapshotSelection, shouldApplyCredentialSnapshot, type CommitResult } from '@/lib/client/credential-state';
 import {
   CREDENTIAL_VAULT_BROADCAST_CHANNEL,
-  CREDENTIAL_VAULT_LEGACY_CLEAR_KEY,
-  CREDENTIAL_VAULT_LEGACY_TOMBSTONE_PREFIX,
   CREDENTIAL_VAULT_LEGACY_V1_KEY,
   CREDENTIAL_VAULT_LEGACY_V1_SELECTION_KEY,
-  CREDENTIAL_VAULT_LEGACY_V2_PROFILE_KEY,
-  CREDENTIAL_VAULT_LEGACY_V2_SECRET_KEY,
-  CREDENTIAL_VAULT_LEGACY_V3_KEY,
-  CREDENTIAL_VAULT_LEGACY_SELECTION_KEY,
   CREDENTIAL_VAULT_PULSE_KEY,
   CREDENTIAL_VAULT_SOURCE_ID,
   clearCredentialVault,
@@ -452,7 +446,7 @@ function CredentialSettings({
               <label><span>上下文预算</span><input type="number" min="32768" max="2000000" step="1024" value={contextTokens} onChange={(event) => { setContextTokens(event.target.value); invalidateVerification(); }} /><small>tokens；用于裁剪图注与复核材料，不能突破模型自身窗口。</small></label>
               <label><span>最大输出</span><input type="number" min="2048" max="131072" step="1024" value={maxOutputTokens} onChange={(event) => { setMaxOutputTokens(event.target.value); invalidateVerification(); }} /><small>首轮实际最多使用 8,000 tokens，避免超长等待和截断。</small></label>
             </div>
-            <p className="control-note">{provider === 'kimi' ? 'K3 的 minimal/low 会映射为 low，medium/high 映射为 high，xhigh/max 映射为 max。k3 最高 1,048,576 tokens 取决于会员档位；k3-256k 固定为 262,144。' : '思考强度会转换为各提供商的原生参数；若所选模型不支持该等级，连通性验证会返回明确错误。'}</p>
+            <p className="control-note">{provider === 'kimi' ? 'K3 的 minimal/low 会映射为 low，medium/high 映射为 high，xhigh/max 映射为 max。k3 最高 1,048,576 tokens 取决于会员档位；k3-256k 固定为 262,144。' : '思考强度会转换为各提供商的原生参数（OpenAI 与兼容协议的 Max 按 XHigh 发送）；若所选模型不支持该等级，连通性验证会返回明确错误。'}</p>
             <label><span>API Key</span><div className="key-field"><input type={showKey ? 'text' : 'password'} autoComplete="new-password" spellCheck={false} value={apiKey} onChange={(event) => { setApiKey(event.target.value); invalidateVerification(); }} placeholder={`${PROVIDERS[provider].keyPrefix}••••••••••••••••`} required /><button type="button" onClick={() => setShowKey((value) => !value)}>{showKey ? '隐藏' : '显示'}</button></div><small>验证会识别一张随机小图并校验 JSON，可能计入少量额度。服务端不持久保存 Key。</small></label>
             <label className="remember-key"><input type="checkbox" checked={rememberKey} onChange={(event) => setRememberKey(event.target.checked)} /><span><strong>关闭浏览器后仍记住此 Key</strong><small>会把密钥明文保存在此浏览器的 IndexedDB；仅建议个人受控设备使用。</small></span></label>
             {message && <div className={`form-message ${message.type}`} role={message.type === 'error' ? 'alert' : 'status'} aria-live={message.type === 'success' ? 'polite' : undefined}>{message.text}</div>}
@@ -696,7 +690,7 @@ function PanelCard({ panel }: { panel: FigurePanel }) {
       <div className="panel-finding"><span>主要发现</span><p>{panel.finding}</p></div>
       <div className="panel-grid"><div><h4>可见元素</h4><BulletList items={panel.visible_elements} /></div><div><h4>视觉编码</h4><BulletList items={panel.encodings} /></div><div><h4>输入数据</h4><BulletList items={panel.input_data} /></div><div><h4>方法路径</h4><BulletList items={panel.methods} /></div></div>
       <div className="interpretation"><strong>科学解读</strong><p>{panel.interpretation}</p></div>
-      <footer>{panel.source_tags.map((tag) => <SourceChip value={tag} key={tag} />)}</footer>
+      <footer>{panel.source_tags.map((tag, index) => <SourceChip value={tag} key={index} />)}</footer>
     </article>
   );
 }
@@ -725,6 +719,11 @@ function ReproductionReview({
   const inputRef = useRef<HTMLInputElement>(null);
   const requestRef = useRef<AbortController | null>(null);
   const generationRef = useRef(0);
+  const valueRef = useRef(value);
+
+  useEffect(() => {
+    valueRef.current = value;
+  }, [value]);
 
   useEffect(() => {
     return () => {
@@ -783,6 +782,7 @@ function ReproductionReview({
     setLoading(true);
     setError('');
     setPhaseMessage('正在发送两张已处理图片。');
+    const comparedCandidate = value.candidateImage;
     try {
       const response = await fetch('/api/analyze', {
         method: 'POST',
@@ -802,7 +802,15 @@ function ReproductionReview({
         if (event.type === 'complete' && event.comparison) completed = event.comparison;
       }, controller.signal);
       if (!completed) throw new Error('没有获得完整的图像对照结果。');
-      if (!controller.signal.aborted && generationRef.current === generation) onChange({ ...value, comparison: completed });
+      if (controller.signal.aborted || generationRef.current !== generation) return;
+      // Another tab may have replaced the candidate while this request ran.
+      const latest = valueRef.current;
+      if (latest.candidateImage !== comparedCandidate) {
+        setPhaseMessage('复现图已在对照期间被更换，本次结果未保存。');
+        return;
+      }
+      setPhaseMessage('');
+      onChange({ ...latest, comparison: completed });
     } catch (compareError) {
       if (controller.signal.aborted) setPhaseMessage('图像对照已取消。');
       else setError(compareError instanceof Error ? compareError.message : '图像对照失败，请稍后重试。');
@@ -828,8 +836,8 @@ function ReproductionReview({
 
       {value.comparison && <div className="comparison-results">
         <section className="score-hero"><div className="score-ring"><strong>{value.comparison.overall_score}</strong><span>/ 100</span></div><div><span>模型估计分</span><h2>视觉差异概览</h2><p>{value.comparison.summary} 该分数仅用于排列修改优先级，不是客观测量结果。</p></div></section>
-        <section className="report-section"><div className="section-kicker">分项结果</div><h2>逐项对照</h2><div className="dimension-table">{value.comparison.dimensions.map((dimension) => <div key={dimension.name}><div className="dimension-score"><strong>{dimension.score}</strong><span>{dimension.name}</span><i><b style={{ width: `${dimension.score}%` }} /></i></div><div><span>参考图</span><p>{dimension.reference}</p></div><div><span>当前复现图</span><p>{dimension.candidate}</p></div><div className="dimension-fix"><span>{dimension.priority}优先级 · 修改建议</span><p>{dimension.fix}</p></div></div>)}</div></section>
-        <div className="content-grid two-column"><section className="report-section"><div className="section-kicker">优先处理</div><h2>优先修正项</h2><BulletList items={value.comparison.blocking_issues} tone="caution" /></section><section className="report-section"><div className="section-kicker">修改顺序</div><h2>下一轮修改顺序</h2><ol className="numbered-list">{value.comparison.next_iteration.map((item, index) => <li key={item}><span>{String(index + 1).padStart(2, '0')}</span><p>{item}</p></li>)}</ol></section></div>
+        <section className="report-section"><div className="section-kicker">分项结果</div><h2>逐项对照</h2><div className="dimension-table">{value.comparison.dimensions.map((dimension, index) => <div key={index}><div className="dimension-score"><strong>{dimension.score}</strong><span>{dimension.name}</span><i><b style={{ width: `${dimension.score}%` }} /></i></div><div><span>参考图</span><p>{dimension.reference}</p></div><div><span>当前复现图</span><p>{dimension.candidate}</p></div><div className="dimension-fix"><span>{dimension.priority}优先级 · 修改建议</span><p>{dimension.fix}</p></div></div>)}</div></section>
+        <div className="content-grid two-column"><section className="report-section"><div className="section-kicker">优先处理</div><h2>优先修正项</h2><BulletList items={value.comparison.blocking_issues} tone="caution" /></section><section className="report-section"><div className="section-kicker">修改顺序</div><h2>下一轮修改顺序</h2><ol className="numbered-list">{value.comparison.next_iteration.map((item, index) => <li key={index}><span>{String(index + 1).padStart(2, '0')}</span><p>{item}</p></li>)}</ol></section></div>
         <section className="comparison-limit"><strong>结果说明</strong><p>{value.comparison.limitations.join('；')}</p></section>
       </div>}
     </div>
@@ -957,7 +965,7 @@ function ReportWorkspace({ workspace, credential, credentialReady, canUseCredent
         </aside>
 
         <div className="report-content" id={`report-panel-${tab}`} role="tabpanel" aria-labelledby={`report-tab-${tab}`} tabIndex={0}>
-          {report.review && <section className="review-summary"><div><span>多模型复核</span><h2>{report.review.models.length} 个模型的结果摘要</h2><p>{report.review.synthesis_note}</p></div><div className="review-model-pills">{report.review.models.map((model) => <span key={`${model.provider}-${model.model}`}><i className={`provider-dot provider-${model.provider}`} />{model.model}<ConfidenceBadge value={model.confidence} /></span>)}</div></section>}
+          {report.review && <section className="review-summary"><div><span>多模型复核</span><h2>{report.review.models.length} 个模型的结果摘要</h2><p>{report.review.synthesis_note}</p></div><div className="review-model-pills">{report.review.models.map((model, index) => <span key={index}><i className={`provider-dot provider-${model.provider}`} />{model.model}<ConfidenceBadge value={model.confidence} /></span>)}</div></section>}
           {report.review?.warnings?.length ? <section className="review-warnings" role="status"><strong>复核提示</strong><BulletList items={report.review.warnings} tone="caution" /></section> : null}
           {tab === 'overview' && (
             <>
@@ -966,17 +974,17 @@ function ReportWorkspace({ workspace, credential, credentialReady, canUseCredent
                 <section className="report-section"><div className="section-kicker">研究问题</div><h2>研究问题与比较</h2><dl className="evidence-dl"><div><dt>研究问题</dt><dd>{report.evidence_chain.question}</dd></div><div><dt>核心比较</dt><dd>{report.evidence_chain.comparison}</dd></div></dl><h4>截图与图注支持的观察</h4><BulletList items={report.evidence_chain.observations} /></section>
                 <section className="report-section"><div className="section-kicker">结论边界</div><h2>证据边界</h2><h4>支持的结论</h4><BulletList items={report.evidence_chain.supported_conclusions} tone="positive" /><h4>不能直接推出</h4><BulletList items={report.evidence_chain.unsupported_conclusions} tone="caution" /></section>
               </div>
-              <section className="report-section"><div className="section-kicker">版式与编码</div><h2>版式与视觉编码</h2><div className="visual-grid"><div><span>布局</span><p>{report.visual_grammar.layout}</p></div><div><span>字体</span><p>{report.visual_grammar.typography}</p></div><div><span>坐标轴</span><p>{report.visual_grammar.axes}</p></div><div><span>图例</span><p>{report.visual_grammar.legends}</p></div><div><span>标注</span><p>{report.visual_grammar.annotations}</p></div></div><div className="palette-row">{report.visual_grammar.palette.map((entry) => { const color = entry.match(/#[0-9a-fA-F]{6}/)?.[0] || '#b9b4aa'; return <span key={entry}><i style={{ backgroundColor: color }} />{entry}</span>; })}</div></section>
-              <section className="report-section"><div className="section-kicker">待确认信息</div><h2>仍需确认的信息</h2><div className="question-list">{report.follow_up_questions.map((question, index) => <div key={question}><span>{String(index + 1).padStart(2, '0')}</span><p>{question}</p></div>)}</div></section>
+              <section className="report-section"><div className="section-kicker">版式与编码</div><h2>版式与视觉编码</h2><div className="visual-grid"><div><span>布局</span><p>{report.visual_grammar.layout}</p></div><div><span>字体</span><p>{report.visual_grammar.typography}</p></div><div><span>坐标轴</span><p>{report.visual_grammar.axes}</p></div><div><span>图例</span><p>{report.visual_grammar.legends}</p></div><div><span>标注</span><p>{report.visual_grammar.annotations}</p></div></div><div className="palette-row">{report.visual_grammar.palette.map((entry, index) => { const color = entry.match(/#[0-9a-fA-F]{6}/)?.[0] || '#b9b4aa'; return <span key={index}><i style={{ backgroundColor: color }} />{entry}</span>; })}</div></section>
+              <section className="report-section"><div className="section-kicker">待确认信息</div><h2>仍需确认的信息</h2><div className="question-list">{report.follow_up_questions.map((question, index) => <div key={index}><span>{String(index + 1).padStart(2, '0')}</span><p>{question}</p></div>)}</div></section>
             </>
           )}
 
-          {tab === 'panels' && <div className="panel-stack">{report.panels.map((panel) => <PanelCard panel={panel} key={panel.id} />)}</div>}
+          {tab === 'panels' && <div className="panel-stack">{report.panels.map((panel, index) => <PanelCard panel={panel} key={index} />)}</div>}
 
           {tab === 'methods' && (
             <>
               <section className="report-section data-hero"><div><div className="section-kicker">数据类型</div><h2>{report.data_requirements.modality}</h2><p>统计单位：{report.data_requirements.statistical_unit}</p></div></section>
-              <div className="content-grid two-column"><section className="report-section"><h3>必需文件</h3><BulletList items={report.data_requirements.files} /><h3>元数据字段</h3><div className="tag-cloud">{report.data_requirements.metadata_fields.map((item) => <span key={item}>{item}</span>)}</div></section><section className="report-section"><h3>预处理路径</h3><ol className="numbered-list">{report.data_requirements.preprocessing.map((item, index) => <li key={item}><span>{String(index + 1).padStart(2, '0')}</span><p>{item}</p></li>)}</ol></section></div>
+              <div className="content-grid two-column"><section className="report-section"><h3>必需文件</h3><BulletList items={report.data_requirements.files} /><h3>元数据字段</h3><div className="tag-cloud">{report.data_requirements.metadata_fields.map((item, index) => <span key={index}>{item}</span>)}</div></section><section className="report-section"><h3>预处理路径</h3><ol className="numbered-list">{report.data_requirements.preprocessing.map((item, index) => <li key={index}><span>{String(index + 1).padStart(2, '0')}</span><p>{item}</p></li>)}</ol></section></div>
               <section className="report-section"><div className="section-kicker">质量控制</div><h2>质量控制与潜在混杂</h2><div className="content-grid two-column inset"><div><h4>必须核查</h4><BulletList items={report.data_requirements.qc} /></div><div><h4>潜在混杂</h4><BulletList items={report.evidence_chain.confounders} tone="caution" /></div></div></section>
             </>
           )}
@@ -984,10 +992,10 @@ function ReportWorkspace({ workspace, credential, credentialReady, canUseCredent
           {tab === 'reproduce' && (
             <>
               <section className="prompt-entry-card"><div><span>复现 Prompt</span><h2>已整理可复制的复现任务说明</h2><p>发送前请补齐占位字段，并核对真实数据与统计单位。</p></div><button type="button" onClick={() => setTab('prompt')}>查看 Prompt</button></section>
-              <section className="report-section"><div className="section-kicker">复现流程</div><div className="section-title-row"><h2>复现步骤</h2><div className="tag-cloud">{report.reproduction.toolchain.map((tool) => <span key={tool}>{tool}</span>)}</div></div><div className="workflow-list">{report.reproduction.workflow_steps.map((step, index) => <div key={`${step.title}-${index}`}><span>{String(index + 1).padStart(2, '0')}</span><div><h3>{step.title}</h3><p>{step.detail}</p><small>输出：{step.output}</small></div></div>)}</div></section>
+              <section className="report-section"><div className="section-kicker">复现流程</div><div className="section-title-row"><h2>复现步骤</h2><div className="tag-cloud">{report.reproduction.toolchain.map((tool, index) => <span key={index}>{tool}</span>)}</div></div><div className="workflow-list">{report.reproduction.workflow_steps.map((step, index) => <div key={`${step.title}-${index}`}><span>{String(index + 1).padStart(2, '0')}</span><div><h3>{step.title}</h3><p>{step.detail}</p><small>输出：{step.output}</small></div></div>)}</div></section>
               <section className="report-section"><div className="section-kicker">参数建议</div><h2>关键参数与合理范围</h2><div className="parameter-table"><div className="parameter-head"><span>参数</span><span>推荐值 / 范围</span><span>对图形的影响</span><span>依据</span></div>{report.reproduction.parameters.map((parameter, index) => <div className="parameter-row" key={`${parameter.name}-${index}`}><strong>{parameter.name}</strong><span><b>{parameter.recommended}</b><small>{parameter.range}</small></span><p>{parameter.impact}</p><span><SourceChip value={parameter.source} /><ConfidenceBadge value={parameter.confidence} /></span></div>)}</div></section>
               <section className="report-section code-section"><div className="code-header"><div><div className="section-kicker">代码框架</div><h2>Python / R 代码框架</h2></div><div><button className={codeLanguage === 'python' ? 'active' : ''} type="button" onClick={() => setCodeLanguage('python')}>Python</button><button className={codeLanguage === 'r' ? 'active' : ''} type="button" onClick={() => setCodeLanguage('r')}>R</button><button type="button" onClick={copyCode} aria-live="polite">{codeCopyState}</button></div></div><pre><code>{codeLanguage === 'python' ? report.reproduction.python_code : report.reproduction.r_code}</code></pre><p className="export-spec"><strong>导出规格</strong>{report.reproduction.export_spec}</p></section>
-              <section className="report-section"><div className="section-kicker">准备清单</div><h2>最小复现清单</h2><div className="checklist">{report.minimum_checklist.map((item) => <label key={item}><input type="checkbox" checked={workspace.checkedItems.includes(item)} onChange={(event) => updateWorkspace({ checkedItems: event.target.checked ? [...new Set([...workspace.checkedItems, item])] : workspace.checkedItems.filter((entry) => entry !== item) })} /><span>{item}</span></label>)}</div></section>
+              <section className="report-section"><div className="section-kicker">准备清单</div><h2>最小复现清单</h2><div className="checklist">{[...new Set(report.minimum_checklist)].map((item) => <label key={item}><input type="checkbox" checked={workspace.checkedItems.includes(item)} onChange={(event) => updateWorkspace({ checkedItems: event.target.checked ? [...new Set([...workspace.checkedItems, item])] : workspace.checkedItems.filter((entry) => entry !== item) })} /><span>{item}</span></label>)}</div></section>
             </>
           )}
 
@@ -1013,7 +1021,7 @@ function ReportWorkspace({ workspace, credential, credentialReady, canUseCredent
             </>
           )}
 
-          {tab === 'compare' && <ReproductionReview key={workspace.updatedAt} referenceImage={previewUrl} credential={credential} credentialReady={credentialReady} canUseCredentials={canUseCredentials} credentialEpoch={credentialEpoch} value={workspace.comparison} onChange={(comparison) => updateWorkspace({ comparison })} />}
+          {tab === 'compare' && <ReproductionReview key={report.meta.generated_at} referenceImage={previewUrl} credential={credential} credentialReady={credentialReady} canUseCredentials={canUseCredentials} credentialEpoch={credentialEpoch} value={workspace.comparison} onChange={(comparison) => updateWorkspace({ comparison })} />}
         </div>
       </div>
     </main>
@@ -1037,6 +1045,7 @@ export default function Home() {
   const credentialLoadGenerationRef = useRef(0);
   const pendingCredentialSelectionRef = useRef<string | null>(null);
   const credentialSelectionDrainActiveRef = useRef(false);
+  const initialCredentialLoadPendingRef = useRef(true);
   const workspaceRef = useRef<WorkspaceRecord | null>(null);
   const workspaceRevisionRef = useRef(0);
   const workspaceMutationRef = useRef(0);
@@ -1411,56 +1420,11 @@ export default function Home() {
           const restoredVault = await loadCredentialVault();
           if (!active || !shouldApplyCredentialSnapshot(generation, credentialLoadGenerationRef.current, restoredVault.revision, vaultRevisionRef.current)) return;
           let resolvedRevision = restoredVault.revision;
-          const seenIds = new Set<string>();
-          let migratedKimiModel = false;
-          let needsEndpointRepair = false;
-          const restored = restoredVault.credentials.reduce<ModelCredential[]>((valid, item) => {
-          if (!item || typeof item !== 'object') return valid;
-          const entry = item as Partial<ModelCredential>;
-          const provider = entry.provider;
-          if (provider !== 'openai' && provider !== 'anthropic' && provider !== 'gemini' && provider !== 'kimi' && provider !== 'compatible') return valid;
-          if (typeof entry.id !== 'string' || !entry.id || seenIds.has(entry.id) || typeof entry.label !== 'string' || !entry.label.trim() || typeof entry.model !== 'string' || !entry.model.trim() || typeof entry.apiKey !== 'string' || entry.apiKey.length < 8) return valid;
-          let normalizedEndpoint: string | null = null;
-          if (typeof entry.endpoint === 'string' && entry.endpoint.trim()) {
-            try {
-              normalizedEndpoint = resolveProviderEndpoint(provider, entry.endpoint);
-            } catch {
-              needsEndpointRepair = true;
-            }
-          } else {
-            needsEndpointRepair = true;
-          }
-          const restoredEffort = REASONING_OPTIONS.some((option) => option.value === entry.reasoningEffort) ? entry.reasoningEffort as ReasoningEffort : 'default';
-          const restoredContext = Number.isInteger(entry.contextTokens) && Number(entry.contextTokens) >= 32_768 && Number(entry.contextTokens) <= 2_000_000 ? Number(entry.contextTokens) : 128_000;
-          const safeDefaultOutput = Math.min(8_000, Math.max(2_048, restoredContext - 16_001));
-          const restoredOutput = Number.isInteger(entry.maxOutputTokens) && Number(entry.maxOutputTokens) >= 2_048 && Number(entry.maxOutputTokens) <= 131_072 && Number(entry.maxOutputTokens) + 16_000 < restoredContext ? Number(entry.maxOutputTokens) : safeDefaultOutput;
-          const legacyKimiModel = provider === 'kimi' && entry.model.trim().toLowerCase() === 'kimi-k3';
-          if (legacyKimiModel) migratedKimiModel = true;
-          seenIds.add(entry.id);
-          valid.push({
-            id: entry.id,
-            label: entry.label.trim(),
-            provider,
-            model: legacyKimiModel ? 'k3' : entry.model.trim(),
-            endpoint: normalizedEndpoint,
-            apiKey: entry.apiKey,
-            reasoningEffort: restoredEffort,
-            contextTokens: restoredContext,
-            maxOutputTokens: restoredOutput,
-            keyHint: typeof entry.keyHint === 'string' ? entry.keyHint : `•••• ${entry.apiKey.slice(-4)}`,
-            secretPersistence: entry.secretPersistence === 'remembered' ? 'remembered' : 'session',
-            verifiedAt: normalizedEndpoint && !legacyKimiModel && typeof entry.verifiedAt === 'string' && !Number.isNaN(Date.parse(entry.verifiedAt)) ? entry.verifiedAt : undefined,
-            verifiedLatencyMs: normalizedEndpoint && !legacyKimiModel && Number.isInteger(entry.verifiedLatencyMs) && Number(entry.verifiedLatencyMs) > 0 && Number(entry.verifiedLatencyMs) < 300_000 ? Number(entry.verifiedLatencyMs) : undefined,
-            createdAt: typeof entry.createdAt === 'string' ? entry.createdAt : new Date().toISOString(),
-            updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : new Date().toISOString(),
-          });
-          return valid;
-          }, []);
+          // loadCredentialVault has already validated and normalized every entry.
+          const restored = restoredVault.credentials;
+          const needsEndpointRepair = restored.some((credential) => !credential.endpoint);
           const restoredSelection = normalizeCredentialSnapshotSelection(restored, restoredVault.selectedId).selectedId;
-          const needsVaultUpdate = restoredSelection !== restoredVault.selectedId
-            || restored.length !== restoredVault.credentials.length
-            || restored.some((credential, index) => credentialFingerprint(credential) !== credentialFingerprint(restoredVault.credentials[index]));
-          if (needsVaultUpdate) {
+          if (restoredSelection !== restoredVault.selectedId) {
             const version = await saveCredentialVault(restored, restoredSelection, restoredVault.revision);
             resolvedRevision = version.revision;
             if (!active || !shouldApplyCredentialSnapshot(generation, credentialLoadGenerationRef.current, resolvedRevision, vaultRevisionRef.current)) return;
@@ -1475,14 +1439,14 @@ export default function Home() {
           setCredentialHydrated(true);
           if (restoredVault.notice) setLoadError(restoredVault.notice);
           else if (needsEndpointRepair) setLoadError('旧配置缺少可用的 Base URL。Key 已保留在当前会话；请在模型设置中补充地址并重新验证。');
-          else if (migratedKimiModel) setLoadError('已将旧 Kimi 模型 ID“kimi-k3”自动更正为“k3”；建议在模型设置中重新验证连接。');
-          else if (restored.length !== restoredVault.credentials.length) setLoadError('部分旧的或无效模型配置已被忽略，请在模型设置中核对。');
         } catch {
           if (active && generation === credentialLoadGenerationRef.current) {
             credentialHydratedRef.current = false;
             setCredentialHydrated(false);
             setLoadError('当前浏览器中的模型配置无法安全读取；为避免覆盖已有密钥，模型设置暂时锁定。请恢复站点存储权限后重新聚焦页面或刷新。');
           }
+        } finally {
+          initialCredentialLoadPendingRef.current = false;
         }
       })();
       startWorkspaceStoragePump();
@@ -1517,11 +1481,24 @@ export default function Home() {
       setSettingsOpen(false);
       setLoadError(message);
     };
+    let backgroundReconcileActive = false;
     const reconcile = (minimumRevision = 0, announce = false) => {
+      // Routine checks (focus, visibility, interval) re-read storage without
+      // locking the page: nothing indicates a change, and flipping the lock
+      // would disable the settings form and the analysis buttons on every
+      // tick. Cross-tab signals have already failed closed before calling.
+      const background = !announce && minimumRevision === 0;
+      if (background && (backgroundReconcileActive || initialCredentialLoadPendingRef.current)) return;
       const wasHydratedAtStart = credentialHydratedRef.current;
-      credentialHydratedRef.current = false;
-      setCredentialHydrated(false);
-      const generation = ++credentialLoadGenerationRef.current;
+      if (background) {
+        backgroundReconcileActive = true;
+      } else {
+        credentialHydratedRef.current = false;
+        setCredentialHydrated(false);
+      }
+      // A background read must not invalidate a save or clear that starts
+      // meanwhile; any such operation bumps the generation and wins.
+      const generation = background ? credentialLoadGenerationRef.current : ++credentialLoadGenerationRef.current;
       void loadCredentialVault().then(async (restored) => {
         if (!active || restored.revision < minimumRevision
           || !shouldApplyCredentialSnapshot(generation, credentialLoadGenerationRef.current, restored.revision, vaultRevisionRef.current)) return;
@@ -1557,6 +1534,8 @@ export default function Home() {
             ? '另一个标签页修改了凭据存储，但新旧版本无法安全合并；当前分析已取消，本页内存密钥已隔离。请关闭旧标签页后在模型设置中清除所有密钥并重新添加。'
             : '本机凭据存储核对失败；当前分析已取消，本页内存密钥已隔离，会话副本仍保留以便恢复。请重新聚焦页面，或在模型设置中显式清除。', false, true);
         }
+      }).finally(() => {
+        if (background) backgroundReconcileActive = false;
       });
     };
     const handleRevision = (value: { revision?: unknown; source?: unknown; cleared?: unknown }) => {
@@ -1570,40 +1549,12 @@ export default function Home() {
       reconcile(revision, true);
     };
     const onStorage = (event: StorageEvent) => {
-      if (event.key === CREDENTIAL_VAULT_LEGACY_V1_SELECTION_KEY
-        || event.key === CREDENTIAL_VAULT_LEGACY_SELECTION_KEY) {
-        reconcile(0, true);
-        return;
-      }
-      if (event.key?.startsWith(CREDENTIAL_VAULT_LEGACY_TOMBSTONE_PREFIX)) {
-        const deletedId = event.key.slice(CREDENTIAL_VAULT_LEGACY_TOMBSTONE_PREFIX.length);
-        if (!deletedId) {
-          failClosed(vaultRevisionRef.current, '旧版标签页写入了无法识别的删除标记；当前分析已取消，本页密钥已暂时清空。');
-        } else {
-          failClosed(vaultRevisionRef.current, '旧版标签页删除了一个模型配置；当前分析已取消，正在按删除标记核对受影响的密钥。', false);
-          const next = removeCredentialFromSnapshot(credentialsRef.current, selectedCredentialRef.current, deletedId);
-          credentialsRef.current = next.credentials;
-          selectedCredentialRef.current = next.selectedId;
-          setCredentials(next.credentials);
-          setSelectedCredential(next.selectedId);
-        }
-        reconcile(0, true);
-        return;
-      }
-      if (event.key === CREDENTIAL_VAULT_LEGACY_CLEAR_KEY) {
-        failClosed(vaultRevisionRef.current, '旧版标签页清除了模型配置；当前分析已取消，本页先行清空密钥并正在核对权威版本。');
+      if (event.key === CREDENTIAL_VAULT_LEGACY_V1_SELECTION_KEY) {
         reconcile(0, true);
         return;
       }
       if (event.key === CREDENTIAL_VAULT_LEGACY_V1_KEY) {
         failClosed(vaultRevisionRef.current, '旧版标签页更新或删除了 v1 模型配置；当前分析已取消，正在按来源标记隔离受影响的密钥。', false, true);
-        reconcile(0, true);
-        return;
-      }
-      if (event.key === CREDENTIAL_VAULT_LEGACY_V3_KEY
-        || event.key === CREDENTIAL_VAULT_LEGACY_V2_PROFILE_KEY
-        || event.key === CREDENTIAL_VAULT_LEGACY_V2_SECRET_KEY) {
-        failClosed(vaultRevisionRef.current, '旧版标签页写入了新的长期配置；当前分析已取消，本页内存中的密钥已隔离，正在不破坏当前会话副本的前提下重新核对。', false, true);
         reconcile(0, true);
         return;
       }

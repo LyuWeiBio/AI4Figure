@@ -69,7 +69,9 @@ function providerErrorMessage(status: number): string {
 
 export function mappedEffort(provider: ProviderId, effort: ReasoningEffort): string | null {
   if (effort === 'default') return null;
-  if (provider === 'openai' && effort === 'minimal') return 'low';
+  // OpenAI-style reasoning effort tops out at xhigh; `max` is not a valid value.
+  if (provider === 'openai') return effort === 'minimal' ? 'low' : effort === 'max' ? 'xhigh' : effort;
+  if (provider === 'compatible') return effort === 'max' ? 'xhigh' : effort;
   if (provider === 'anthropic') return effort === 'minimal' ? 'low' : effort;
   if (provider === 'gemini') {
     if (effort === 'minimal' || effort === 'low' || effort === 'medium') return effort;

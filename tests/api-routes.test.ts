@@ -155,6 +155,39 @@ describe('connection validation route', () => {
   });
 });
 
+describe('API host allowlist', () => {
+  function hostRequest(path: string, host: string, body: unknown) {
+    return new Request(`http://local.test${path}`, {
+      method: 'POST',
+      headers: { host, 'content-type': 'application/json', 'sec-fetch-site': 'same-origin', 'cf-connecting-ip': `198.51.100.${clientSequence++}` },
+      body: JSON.stringify(body),
+    });
+  }
+
+  it('rejects a DNS-rebinding host before reading the body or calling a provider', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const body = { credentials: [requestCredential()], image: `data:image/png;base64,${tinyPngBase64}` };
+    for (const handler of [analyze, validateConnection]) {
+      const response = await handler(hostRequest('/api/analyze', 'attacker.example:3000', body));
+      expect(response.status).toBe(403);
+      await expect(response.json()).resolves.toMatchObject({ code: 'HOST_NOT_ALLOWED' });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('accepts loopback hosts and the configured public site origin', async () => {
+    vi.stubEnv('SITE_ORIGIN', 'https://figure.example.org');
+    for (const host of ['localhost:3000', '127.0.0.1:3000', '[::1]:3000', 'figure.example.org']) {
+      const response = await validateConnection(hostRequest('/api/validate-connection', host, {}));
+      expect(response.status).toBe(400);
+      await expect(response.json()).resolves.toMatchObject({ code: 'VALIDATION_FAILED' });
+    }
+    const other = await validateConnection(hostRequest('/api/validate-connection', 'figure.example.org.attacker.example', {}));
+    expect(other.status).toBe(403);
+  });
+});
+
 describe('analysis route orchestration', () => {
   it('reports the global deadline instead of an earlier fast provider 4xx after all calls settle', () => {
     const fastUnauthorized = new ProviderRequestError('unauthorized', 401, 'PROVIDER_HTTP_ERROR', false);

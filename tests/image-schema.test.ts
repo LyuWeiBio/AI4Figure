@@ -1,8 +1,10 @@
+import { deflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { parseCredential } from '@/lib/server/credential-input';
 import { ImageInputError, parseImageDataUrl } from '@/lib/server/image-data';
 import { tinyPngBase64 } from './fixtures';
 import { comparisonModelOutputSchema, figureModelOutputSchema, parseModelOutput } from '@/lib/server/report-schemas';
+import { normalizeReport } from '@/lib/server/report-normalize';
 import { createVisionProbes } from '@/lib/server/vision-probe';
 import { rawFigureReport } from './fixtures';
 
@@ -123,6 +125,31 @@ describe('image input validation', () => {
 
   it('rejects malformed base64', () => {
     expect(() => parseImageDataUrl('data:image/png;base64,abc=def')).toThrow(/编码无效/);
+    expect(() => parseImageDataUrl('data:image/png;base64,AB=C')).toThrow(/编码无效/);
+    expect(() => parseImageDataUrl('data:image/png;base64,A===')).toThrow(/编码无效/);
+  });
+
+  it('accepts a valid multi-megabyte upload near the server size limit', () => {
+    // Uncompressed noise keeps the PNG above 4 MB, inside the 4.8 MB limit and
+    // the 4.5 MB browser re-encode target that real uploads can reach.
+    const width = 1_400;
+    const height = 1_000;
+    const scanlines = Buffer.alloc(height * (1 + width * 3));
+    for (let index = 0; index < scanlines.length; index += 1) scanlines[index] = (Math.imul(index, 2_654_435_761) >>> 13) & 0xff;
+    for (let row = 0; row < height; row += 1) scanlines[row * (1 + width * 3)] = 0;
+    const header = Buffer.alloc(13);
+    header.writeUInt32BE(width, 0);
+    header.writeUInt32BE(height, 4);
+    header[8] = 8;
+    header[9] = 2;
+    const bytes = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      pngChunk('IHDR', header),
+      pngChunk('IDAT', deflateSync(scanlines, { level: 0 })),
+      pngChunk('IEND', Buffer.alloc(0)),
+    ]);
+    expect(bytes.length).toBeGreaterThan(4_000_000);
+    expect(parseImageDataUrl(`data:image/png;base64,${bytes.toString('base64')}`)).toMatchObject({ width, height, decodedBytes: bytes.length });
   });
 
   it('creates fresh, valid PNG probes for each connection test', () => {
@@ -160,6 +187,17 @@ describe('strict model output validation', () => {
       next_iteration: [],
       limitations: [],
     })).toThrow(/结构校验/);
+  });
+
+  it('drops duplicate list entries and evidence tags so they cannot collide in the UI', () => {
+    const raw = parseModelOutput(figureModelOutputSchema, {
+      ...rawFigureReport,
+      panels: [{ ...rawFigureReport.panels[0], source_tags: ['截图可见', '截图可见', '模型推断'] }],
+      minimum_checklist: ['真实数据', ' 真实数据 ', '统计单位'],
+    });
+    const report = normalizeReport(raw, 'openai', 'gpt-5.6-terra', 'sk-test-12345678');
+    expect(report.minimum_checklist).toEqual(['真实数据', '统计单位']);
+    expect(report.panels[0].source_tags).toEqual(['截图可见', '模型推断']);
   });
 
   it('bounds repeated evidence and uncertainty fields to prevent oversized model output', () => {

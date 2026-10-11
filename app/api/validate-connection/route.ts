@@ -8,6 +8,7 @@ import {
   createChildSignal,
   createRequestContext,
   InFlightGate,
+  isAllowedHost,
   MemoryRateLimiter,
   problemResponse,
   readLimitedJson,
@@ -32,6 +33,10 @@ function json(body: Record<string, unknown>, requestId: string, init?: ResponseI
 
 export async function POST(request: Request) {
   const context = createRequestContext(request, 45_000);
+  if (!isAllowedHost(request)) {
+    context.dispose();
+    return problemResponse({ code: 'HOST_NOT_ALLOWED', message: '不接受来自未授权主机的模型验证。公开部署请在 SITE_ORIGIN 中配置站点地址。', requestId: context.id }, 403);
+  }
   const contentType = request.headers.get('content-type') || '';
   if (contentType.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
     context.dispose();

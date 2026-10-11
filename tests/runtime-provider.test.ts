@@ -135,6 +135,14 @@ describe('provider adapter', () => {
     expect(body.input[0].content.some((part: { type: string }) => part.type === 'input_image')).toBe(true);
     const minimalBody = JSON.parse(String(buildProviderRequest(credential({ reasoningEffort: 'minimal' }), task).body));
     expect(minimalBody.reasoning).toEqual({ effort: 'low' });
+    const maxBody = JSON.parse(String(buildProviderRequest(credential({ reasoningEffort: 'max' }), task).body));
+    expect(maxBody.reasoning).toEqual({ effort: 'xhigh' });
+  });
+
+  it('never sends the unsupported max effort to OpenAI-compatible chat completions', () => {
+    const compatible = credential({ provider: 'compatible', reasoningEffort: 'max', endpoint: 'https://gateway.example.com/v1/chat/completions' });
+    expect(JSON.parse(String(buildProviderRequest(compatible, task).body)).reasoning_effort).toBe('xhigh');
+    expect(JSON.parse(String(buildProviderRequest({ ...compatible, reasoningEffort: 'high' }, task).body)).reasoning_effort).toBe('high');
   });
 
   it('checks non-empty completed responses before parsing model JSON', async () => {
