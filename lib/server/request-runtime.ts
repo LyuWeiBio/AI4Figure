@@ -232,6 +232,33 @@ export function clientId(request: Request) {
   return isIpv4 || isIpv6 ? value : 'local-anonymous';
 }
 
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+function configuredSiteHostname() {
+  const value = process.env.SITE_ORIGIN?.trim();
+  if (!value) return null;
+  try {
+    return new URL(value).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+// A DNS-rebinding page reaches this server as "same-origin", so Sec-Fetch-Site
+// cannot stop it; its attacker-controlled Host name can. Browsers always send
+// Host, so a request without one is not a rebinding attempt.
+export function isAllowedHost(request: Request) {
+  const host = request.headers.get('host');
+  if (!host) return true;
+  let hostname: string;
+  try {
+    hostname = new URL(`http://${host}`).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return LOOPBACK_HOSTNAMES.has(hostname) || hostname === configuredSiteHostname();
+}
+
 export function problemResponse(problem: ApiProblem, status: number, headers?: HeadersInit) {
   const responseHeaders = new Headers(headers);
   responseHeaders.set('Cache-Control', 'no-store');

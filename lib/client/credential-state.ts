@@ -26,15 +26,6 @@ export function normalizeCredentialSnapshotSelection(credentials: ModelCredentia
   };
 }
 
-export function removeCredentialFromSnapshot(
-  current: ModelCredential[],
-  selectedId: string,
-  deletedId: string,
-) {
-  const credentials = current.filter((credential) => credential.id !== deletedId);
-  return normalizeCredentialSnapshotSelection(credentials, selectedId);
-}
-
 export function commitCredentialVersioned(
   current: ModelCredential[],
   credential: ModelCredential,

@@ -10,6 +10,13 @@ describe('local production configuration', () => {
     expect(readFileSync(new URL('../.npmrc', import.meta.url), 'utf8')).toContain('engine-strict=true');
   });
 
+  it('keeps npm scripts runnable without a POSIX shell', () => {
+    const packageJson = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { scripts: Record<string, string> };
+    for (const [name, command] of Object.entries(packageJson.scripts)) {
+      expect(command, name).not.toMatch(/\$\{|\$PPID|\bexec\s|\bexport\s|;/);
+    }
+  });
+
   it('does not allow arbitrary WebSocket destinations outside development', () => {
     const csp = securityHeaders.find((header) => header.key === 'Content-Security-Policy')?.value || '';
     expect(csp).toContain("connect-src 'self'");

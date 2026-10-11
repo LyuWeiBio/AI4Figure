@@ -19,7 +19,8 @@ function clean(value: string, secrets: string[], max = 12_000) {
 }
 
 function cleanList(values: string[], secrets: string[], maxItems = 40, maxLength = 2_000) {
-  return values.slice(0, maxItems).map((value) => clean(value, secrets, maxLength)).filter(Boolean);
+  // Repeated entries add nothing and would collide as React keys and checklist IDs.
+  return [...new Set(values.slice(0, maxItems).map((value) => clean(value, secrets, maxLength)).filter(Boolean))];
 }
 
 function boundPrompt(value: string) {
@@ -39,7 +40,7 @@ export function normalizeReport(raw: FigureModelOutput, provider: ProviderId, mo
     interpretation: clean(panel.interpretation, secrets),
     input_data: cleanList(panel.input_data, secrets),
     methods: cleanList(panel.methods, secrets),
-    source_tags: panel.source_tags.slice(0, 4),
+    source_tags: [...new Set(panel.source_tags)].slice(0, 4),
     confidence: panel.confidence,
   }));
   const generatedPrompt = clean(raw.reproduction.recommended_prompt.prompt, secrets, 32_000);

@@ -212,7 +212,9 @@ export function parseImageDataUrl(value: string, options?: { maxBytes?: number; 
   if (!match) throw new ImageInputError('图片格式无效，请使用 PNG、JPG 或 WebP。', 415, 'IMAGE_TYPE_UNSUPPORTED');
   const mimeType = match[1] as SupportedImageMime;
   const base64 = match[2];
-  if (base64.length % 4 !== 0 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(base64)) {
+  // Keep this check linear: a grouped `(?:...{4})*` pattern overflows V8's
+  // regexp backtracking stack on multi-megabyte uploads.
+  if (base64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(base64)) {
     throw new ImageInputError('图片编码无效，请重新导出截图。');
   }
   const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;

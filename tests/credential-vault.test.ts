@@ -176,11 +176,9 @@ describe('credential vault persistence', () => {
     expect((await loadCredentialVault()).credentials.map((entry) => entry.id)).toEqual(allowed.map((entry) => entry.id));
   });
 
-  it('backfills security metadata on an over-capacity v4 vault without truncating credentials', async () => {
-    const { localStorage } = installStorage();
+  it('loads an over-capacity v4 vault without truncating credentials or rewriting obsolete fields', async () => {
+    installStorage();
     const remembered = Array.from({ length: 21 }, (_, index) => credential('remembered', `remembered-${index + 1}`));
-    localStorage.setItem('ai4figure-remembered-profiles-v2', '[]');
-    localStorage.setItem('ai4figure-remembered-secrets-v2', '[]');
     const raw = {
       kind: 'ai4figure-credential-vault-v4',
       revision: 7,
@@ -195,22 +193,16 @@ describe('credential vault persistence', () => {
     await putRawPersistent(raw);
 
     const restored = await loadCredentialVault();
-    expect(restored.revision).toBe(8);
+    expect(restored.revision).toBe(7);
     expect(restored.selectedId).toBe(remembered[20].id);
     expect(restored.credentials).toEqual(remembered);
     expect(restored.notice).toMatch(/超限.*全部记录已保留/);
-    expect(await getRawPersistent()).toMatchObject({
-      ...raw,
-      revision: 8,
-      legacySourceFingerprints: expect.any(Object),
-    });
+    expect(await getRawPersistent()).toEqual(raw);
   });
 
   it('allows an over-capacity remembered vault to recover through revisioned deletions', async () => {
-    const { localStorage } = installStorage();
+    installStorage();
     const remembered = Array.from({ length: 22 }, (_, index) => credential('remembered', `remembered-${index + 1}`));
-    localStorage.setItem('ai4figure-remembered-profiles-v2', '[]');
-    localStorage.setItem('ai4figure-remembered-secrets-v2', '[]');
     await putRawPersistent({
       kind: 'ai4figure-credential-vault-v4',
       revision: 7,
@@ -360,8 +352,6 @@ describe('credential vault persistence', () => {
   it('does not consume a v1 key while a global session barrier is active', async () => {
     const { localStorage } = installStorage();
     const legacy = credential('remembered', 'blocked-by-global');
-    localStorage.setItem('ai4figure-remembered-profiles-v2', '[]');
-    localStorage.setItem('ai4figure-remembered-secrets-v2', '[]');
     await putRawPersistent({
       kind: 'ai4figure-credential-vault-v4',
       revision: 3,
@@ -588,36 +578,6 @@ describe('credential vault persistence', () => {
     expect(restored.credentials.some((entry) => entry.id === remembered.id)).toBe(true);
   });
 
-  it('migrates every over-capacity v2 remembered entry while retaining the legacy copy', async () => {
-    const { localStorage } = installStorage();
-    const remembered = Array.from({ length: 21 }, (_, index) => credential('remembered', `remembered-${index + 1}`));
-    localStorage.setItem('ai4figure-remembered-profiles-v2', JSON.stringify(remembered.map(profileFor)));
-    localStorage.setItem('ai4figure-remembered-secrets-v2', JSON.stringify(remembered.map((entry) => ({ credentialId: entry.id, apiKey: entry.apiKey }))));
-
-    const restored = await loadCredentialVault();
-    expect(restored.credentials).toEqual(remembered);
-    expect(JSON.parse(localStorage.getItem('ai4figure-remembered-profiles-v2') || 'null')).toHaveLength(21);
-    expect((await getRawPersistent() as { credentials: ModelCredential[] }).credentials).toEqual(remembered);
-  });
-
-  it('migrates every over-capacity v3 remembered entry while retaining the legacy source', async () => {
-    const { localStorage } = installStorage();
-    const remembered = Array.from({ length: 21 }, (_, index) => credential('remembered', `remembered-${index + 1}`));
-    localStorage.setItem('ai4figure-remembered-vault-v3', JSON.stringify({
-      version: 3,
-      revision: 5,
-      clearFence: 'initial',
-      credentials: remembered,
-      selectedId: remembered[20].id,
-    }));
-
-    const restored = await loadCredentialVault();
-    expect(restored.credentials).toEqual(remembered);
-    expect(restored.selectedId).toBe(remembered[20].id);
-    expect(localStorage.getItem('ai4figure-remembered-vault-v3')).toContain(remembered[20].apiKey);
-    expect((await getRawPersistent() as { credentials: ModelCredential[] }).credentials).toEqual(remembered);
-  });
-
   it('does not roll back a committed clear when legacy localStorage enumeration is denied', async () => {
     const { sessionStorage, localStorage } = installStorage();
     await saveCredentialVault([credential('session')], 'credential-1', 0);
@@ -807,27 +767,6 @@ describe('credential vault persistence', () => {
     expect(localStorage.getItem('ai4figure-remembered-secrets-v2')).toBeNull();
     expect([...localStorage.values.values()].join(' ')).not.toContain('sk-super-secret');
     expect((await loadCredentialVault()).credentials[0].secretPersistence).toBe('session');
-  });
-
-  it('retains a migrated v2 source and locks when an old tab changes it', async () => {
-    const { localStorage } = installStorage();
-    const remembered = credential('remembered');
-    const rawProfiles = JSON.stringify([{ ...remembered, apiKey: undefined }]);
-    const rawSecrets = JSON.stringify([{ credentialId: remembered.id, apiKey: remembered.apiKey }]);
-    localStorage.setItem('ai4figure-remembered-profiles-v2', rawProfiles);
-    localStorage.setItem('ai4figure-remembered-secrets-v2', rawSecrets);
-    const migrated = await loadCredentialVault();
-    expect(migrated.credentials).toEqual([remembered]);
-    expect(localStorage.getItem('ai4figure-remembered-secrets-v2')).toBe(rawSecrets);
-
-    localStorage.setItem('ai4figure-remembered-profiles-v2', '[]');
-    localStorage.setItem('ai4figure-remembered-secrets-v2', '[]');
-    await expect(loadCredentialVault()).rejects.toThrow(/旧版标签页修改/);
-    expect((await getRawPersistent() as { credentials: ModelCredential[] }).credentials).toEqual([remembered]);
-
-    await clearCredentialVault(migrated.revision);
-    expect(localStorage.getItem('ai4figure-remembered-profiles-v2')).toBe('[]');
-    expect(localStorage.getItem('ai4figure-remembered-secrets-v2')).toBe('[]');
   });
 
   it('uses an atomic IndexedDB revision so a stale tab cannot restore a cleared key', async () => {
@@ -1088,343 +1027,51 @@ describe('credential vault persistence', () => {
     expect([...sessionStorage.values.values()].join(' ')).not.toContain('sk-super-secret');
   });
 
-  it('carries a v3 clear fence into v4 so stale session keys cannot reappear', async () => {
-    const { sessionStorage, localStorage } = installStorage();
-    await saveCredentialVault([credential('session')], 'credential-1', 0);
-    localStorage.setItem('ai4figure-credential-clear-fence-v3', 'cleared-fence');
-    localStorage.setItem('ai4figure-remembered-vault-v3', JSON.stringify({
-      version: 3,
-      revision: 5,
-      clearFence: 'cleared-fence',
-      credentials: [],
-      selectedId: '',
-    }));
-    const restored = await loadCredentialVault();
-    expect(restored.revision).toBe(5);
-    expect(restored.credentials).toEqual([]);
-    expect([...sessionStorage.values.values()].join(' ')).not.toContain('sk-super-secret');
-  });
-
-  it('clears existing remembered credentials when a legacy tab publishes a new clear fence', async () => {
-    const { localStorage } = installStorage();
-    const saved = await saveCredentialVault([credential('remembered')], 'credential-1');
-    localStorage.setItem('ai4figure-credential-clear-fence-v3', 'legacy-clear-1');
-    localStorage.setItem('ai4figure-remembered-vault-v3', JSON.stringify({
-      version: 3,
-      revision: 4,
-      clearFence: 'legacy-clear-1',
-      credentials: [],
-      selectedId: '',
-    }));
-    const restored = await loadCredentialVault();
-    expect(restored.revision).toBeGreaterThan(saved.revision);
-    expect(restored.credentials).toEqual([]);
-  });
-
-  it('honors a later legacy clear after a native clear and a new remembered save', async () => {
-    const { localStorage } = installStorage();
-    const first = await saveCredentialVault([credential('remembered')], 'credential-1');
-    const cleared = await clearCredentialVault(first.revision);
-    const second = await saveCredentialVault([credential('remembered', 'credential-2')], 'credential-2', cleared.revision);
-    localStorage.setItem('ai4figure-credential-clear-fence-v3', 'legacy-clear-2');
-    localStorage.setItem('ai4figure-remembered-vault-v3', JSON.stringify({
-      version: 3,
-      revision: 9,
-      clearFence: 'legacy-clear-2',
-      credentials: [],
-      selectedId: '',
-    }));
-    const restored = await loadCredentialVault();
-    expect(restored.revision).toBeGreaterThan(second.revision);
-    expect(restored.credentials).toEqual([]);
-  });
-
-  it('does not ignore later ambiguous v2 changes after a native clear and re-add', async () => {
-    const { localStorage } = installStorage();
-    const first = await saveCredentialVault([credential('remembered')], 'credential-1', 0);
-    const cleared = await clearCredentialVault(first.revision);
-    const current = credential('remembered', 'credential-2');
-    await saveCredentialVault([current], current.id, cleared.revision);
-
-    const staleLegacy = credential('remembered', 'legacy-stale');
-    localStorage.setItem('ai4figure-remembered-profiles-v2', JSON.stringify([profileFor(staleLegacy)]));
-    localStorage.setItem('ai4figure-remembered-secrets-v2', JSON.stringify([{ credentialId: staleLegacy.id, apiKey: staleLegacy.apiKey }]));
-    await expect(loadCredentialVault()).rejects.toThrow(/旧版标签页修改/);
-  });
-
-  it('applies a legacy tombstone even when another credential was edited afterward, but only once', async () => {
-    const { localStorage } = installStorage();
-    const first = credential('remembered', 'credential-1');
-    const second = credential('remembered', 'credential-2');
-    const created = await saveCredentialVault([first, second], first.id);
-    const editedSecond = { ...second, updatedAt: '2026-01-02T00:00:00.000Z' };
-    await saveCredentialVault([first, editedSecond], editedSecond.id, created.revision);
-    localStorage.setItem('ai4figure-credential-tombstone-v3:credential-1', JSON.stringify({ fence: 'initial', revision: 5 }));
-    const deleted = await loadCredentialVault();
-    expect(deleted.credentials.map((entry) => entry.id)).toEqual(['credential-2']);
-    expect(deleted.credentials[0].updatedAt).toBe(editedSecond.updatedAt);
-
-    await saveCredentialVault([editedSecond, first], first.id, deleted.revision);
-    expect((await loadCredentialVault()).credentials.map((entry) => entry.id).sort()).toEqual(['credential-1', 'credential-2']);
-  });
-
-  it('materializes a tombstone for a session-only credential and blocks its authorization', async () => {
-    const { localStorage } = installStorage();
-    const session = credential('session', 'session-only');
-    await saveCredentialVault([session], session.id, 0);
-    localStorage.setItem('ai4figure-credential-tombstone-v3:session-only', JSON.stringify({ fence: 'initial', revision: 1 }));
-
-    const restored = await loadCredentialVault();
-    expect(restored.credentials).toEqual([]);
-    expect(restored.notice).toMatch(/删除操作|权威记录/);
-  });
-
-  it('locks a session-only vault when an old v2 tab later publishes an ambiguous clear', async () => {
-    const { localStorage } = installStorage();
-    const session = credential('session', 'session-only');
-    const saved = await saveCredentialVault([session], session.id, 0);
-    expect(saved.revision).toBe(0);
-    expect(await getRawPersistent()).toMatchObject({ revision: 0, legacySourceFingerprints: expect.any(Object) });
-
-    localStorage.setItem('ai4figure-remembered-profiles-v2', '[]');
-    localStorage.setItem('ai4figure-remembered-secrets-v2', '[]');
-    await expect(loadCredentialVault()).rejects.toThrow(/旧版标签页修改/);
-  });
-
-  it('backfills legacy source fingerprints before trusting a pre-upgrade v4 envelope', async () => {
-    const { localStorage } = installStorage();
-    const remembered = credential('remembered');
-    await putRawPersistent({
-      kind: 'ai4figure-credential-vault-v4',
-      revision: 1,
-      clearRevision: 0,
-      credentials: [remembered],
-      selectedId: remembered.id,
-      sessionBarriers: [],
-      legacyClearFence: 'initial',
-      legacyTombstones: [],
-      legacyV2Bridge: true,
-    });
-
-    const upgraded = await loadCredentialVault();
-    expect(upgraded.credentials).toEqual([remembered]);
-    expect(await getRawPersistent()).toMatchObject({
-      revision: 2,
-      legacySourceFingerprints: expect.any(Object),
-    });
-
-    localStorage.setItem('ai4figure-remembered-profiles-v2', '[]');
-    localStorage.setItem('ai4figure-remembered-secrets-v2', '[]');
-    await expect(loadCredentialVault()).rejects.toThrow(/旧版标签页修改/);
-  });
-
-  it('fails closed instead of silently truncating the 101st active legacy tombstone', async () => {
-    const { localStorage } = installStorage();
-    const target = credential('session', 'target');
-    await saveCredentialVault([target], target.id, 0);
-    for (let index = 0; index < 100; index += 1) {
-      localStorage.setItem(
-        `ai4figure-credential-tombstone-v3:dummy-${String(index).padStart(3, '0')}`,
-        JSON.stringify({ fence: 'initial', revision: 1 }),
-      );
-    }
-    localStorage.setItem('ai4figure-credential-tombstone-v3:target', JSON.stringify({ fence: 'initial', revision: 1 }));
-
-    await expect(loadCredentialVault()).rejects.toThrow(/删除标记/);
-  });
-
-  it('still fails closed on tombstone overflow after a native clear and session re-add', async () => {
-    const { localStorage } = installStorage();
-    const initial = await saveCredentialVault([credential('session', 'initial')], 'initial', 0);
-    const cleared = await clearCredentialVault(initial.revision);
-    const target = credential('session', 'target');
-    await saveCredentialVault([target], target.id, cleared.revision);
-    const fence = localStorage.getItem('ai4figure-credential-clear-fence-v3');
-    expect(fence).toBeTruthy();
-    for (let index = 0; index < 100; index += 1) {
-      localStorage.setItem(
-        `ai4figure-credential-tombstone-v3:dummy-after-clear-${String(index).padStart(3, '0')}`,
-        JSON.stringify({ fence, revision: 1 }),
-      );
-    }
-    localStorage.setItem('ai4figure-credential-tombstone-v3:target', JSON.stringify({ fence, revision: 1 }));
-
-    await expect(loadCredentialVault()).rejects.toThrow(/删除标记/);
-  });
-
-  it('does not trust a re-added session key when tombstone enumeration is denied after clear', async () => {
-    const { localStorage } = installStorage();
-    const initial = await saveCredentialVault([credential('session', 'initial')], 'initial', 0);
-    const cleared = await clearCredentialVault(initial.revision);
-    const current = credential('session', 'current');
-    await saveCredentialVault([current], current.id, cleared.revision);
-    localStorage.failEnumerate = true;
-
-    await expect(loadCredentialVault()).rejects.toThrow(/删除标记/);
-  });
-
-  it('rolls back a concurrent save and applies only the newly tombstoned credential', async () => {
-    const { localStorage } = installStorage();
-    const first = credential('remembered', 'credential-1');
-    const second = credential('remembered', 'credential-2');
-    const session = credential('session', 'session-kept');
-    const pending = credential('remembered', 'pending-save');
-    const initial = await saveCredentialVault([session, first, second], first.id, 0);
-    let fenceReads = 0;
-    localStorage.afterGet = (key) => {
-      if (key !== 'ai4figure-credential-clear-fence-v3' || ++fenceReads !== 3) return;
-      localStorage.values.set('ai4figure-credential-tombstone-v3:credential-1', JSON.stringify({ fence: 'initial', revision: 9 }));
-    };
-
-    await expect(saveCredentialVault([session, first, second, pending], pending.id, initial.revision))
-      .rejects.toBeInstanceOf(CredentialVaultConflictError);
-    localStorage.afterGet = undefined;
-    const restored = await loadCredentialVault();
-    expect(restored.credentials.map((entry) => entry.id).sort()).toEqual([second.id, session.id].sort());
-  });
-
-  it('rejects a save when an unprocessed legacy tombstone already exists before its snapshot', async () => {
-    const { localStorage } = installStorage();
-    const first = credential('remembered', 'credential-1');
-    const second = credential('remembered', 'credential-2');
-    const saved = await saveCredentialVault([first, second], first.id, 0);
-    localStorage.setItem('ai4figure-credential-tombstone-v3:credential-1', JSON.stringify({ fence: 'initial', revision: 9 }));
-
-    await expect(saveCredentialVault([first, second], second.id, saved.revision))
-      .rejects.toBeInstanceOf(CredentialVaultConflictError);
-    const restored = await loadCredentialVault();
-    expect(restored.credentials).toEqual([second]);
-  });
-
-  it('rejects a save when an unprocessed legacy clear already exists before its snapshot', async () => {
-    const { localStorage } = installStorage();
-    const remembered = credential('remembered');
-    const saved = await saveCredentialVault([remembered], remembered.id, 0);
-    localStorage.setItem('ai4figure-credential-clear-fence-v3', 'legacy-clear-before-save');
-    localStorage.setItem('ai4figure-remembered-vault-v3', JSON.stringify({
-      version: 3,
-      revision: 7,
-      clearFence: 'legacy-clear-before-save',
-      credentials: [],
-      selectedId: '',
-    }));
-
-    await expect(saveCredentialVault([remembered], remembered.id, saved.revision))
-      .rejects.toBeInstanceOf(CredentialVaultConflictError);
-    expect((await loadCredentialVault()).credentials).toEqual([]);
-  });
-
-  it('absorbs a clear that occurs after the legacy snapshot but before the IDB commit', async () => {
-    const { localStorage } = installStorage();
-    const remembered = credential('remembered');
-    localStorage.setItem('ai4figure-remembered-vault-v3', JSON.stringify({
-      version: 3,
-      revision: 3,
-      clearFence: 'initial',
-      credentials: [remembered],
-      selectedId: remembered.id,
-    }));
-    let injected = false;
-    localStorage.afterGet = (key) => {
-      if (injected || key !== 'ai4figure-credential-clear-fence-v3') return;
-      injected = true;
-      localStorage.values.set('ai4figure-credential-clear-fence-v3', 'clear-during-read');
-      localStorage.values.set('ai4figure-remembered-vault-v3', JSON.stringify({
-        version: 3,
-        revision: 4,
-        clearFence: 'clear-during-read',
-        credentials: [],
-        selectedId: '',
-      }));
-    };
-    expect((await loadCredentialVault()).credentials).toEqual([]);
-    expect(localStorage.getItem('ai4figure-credential-clear-fence-v3')).toBe('clear-during-read');
-  });
-
-  it('never invokes destructive legacy cleanup after a successful migration', async () => {
-    const { localStorage } = installStorage();
-    const remembered = credential('remembered');
-    localStorage.setItem('ai4figure-remembered-vault-v3', JSON.stringify({
-      version: 3,
-      revision: 3,
-      clearFence: 'initial',
-      credentials: [remembered],
-      selectedId: remembered.id,
-    }));
-    const removed = vi.fn();
-    localStorage.beforeRemove = removed;
-    expect((await loadCredentialVault()).credentials).toEqual([remembered]);
-    expect(removed).not.toHaveBeenCalled();
-    expect(localStorage.getItem('ai4figure-remembered-vault-v3')).toContain(remembered.apiKey);
-  });
-
-  it('does not migrate a v2 key deleted while the IDB migration is in flight', async () => {
-    const { localStorage } = installStorage();
-    const remembered = credential('remembered');
-    localStorage.setItem('ai4figure-remembered-profiles-v2', JSON.stringify([{ ...remembered, apiKey: undefined }]));
-    localStorage.setItem('ai4figure-remembered-secrets-v2', JSON.stringify([{ credentialId: remembered.id, apiKey: remembered.apiKey }]));
-    let injected = false;
-    localStorage.afterGet = (key) => {
-      if (injected || key !== 'ai4figure-remembered-secrets-v2') return;
-      injected = true;
-      localStorage.values.delete('ai4figure-remembered-profiles-v2');
-      localStorage.values.delete('ai4figure-remembered-secrets-v2');
-    };
-    await expect(loadCredentialVault()).rejects.toThrow(/旧版标签页修改/);
-    expect(localStorage.getItem('ai4figure-remembered-profiles-v2')).toBeNull();
-    expect(localStorage.getItem('ai4figure-remembered-secrets-v2')).toBeNull();
-  });
-
-  it('keeps the durable vault intact when tombstone enumeration is temporarily denied', async () => {
-    const { localStorage } = installStorage();
-    await saveCredentialVault([credential('remembered')], 'credential-1');
-    localStorage.failEnumerate = true;
-    await expect(loadCredentialVault()).rejects.toThrow(/无法核对旧版删除标记/);
-    localStorage.failEnumerate = false;
-    expect((await loadCredentialVault()).credentials.map((entry) => entry.id)).toEqual(['credential-1']);
-  });
-
-  it('does not publish a legacy clear fence when a stale IDB clear conflicts', async () => {
-    const { localStorage } = installStorage();
+  it('keeps the winning save when a stale IDB clear conflicts', async () => {
+    installStorage();
     const initial = await saveCredentialVault([credential('remembered')], 'credential-1');
     const winner = await saveCredentialVault([
       credential('remembered'),
       credential('remembered', 'credential-2'),
     ], 'credential-2', initial.revision);
-    const fenceBefore = localStorage.getItem('ai4figure-credential-clear-fence-v3');
     await expect(clearCredentialVault(initial.revision)).rejects.toBeInstanceOf(CredentialVaultConflictError);
-    expect(localStorage.getItem('ai4figure-credential-clear-fence-v3')).toBe(fenceBefore);
     const restored = await loadCredentialVault();
     expect(restored.revision).toBe(winner.revision);
     expect(restored.credentials.map((entry) => entry.id).sort()).toEqual(['credential-1', 'credential-2']);
   });
 
-  it('publishes backward-compatible clear signals only after a native clear commits', async () => {
+  it('does not migrate unreleased v2/v3 copies, reports them, and removes them on clear', async () => {
     const { localStorage } = installStorage();
-    const saved = await saveCredentialVault([credential('remembered')], 'credential-1');
-    await clearCredentialVault(saved.revision);
-    expect(localStorage.getItem('ai4figure-credential-clear-fence-v3')).toMatch(/^v4-/);
-    expect(localStorage.getItem('ai4figure-remembered-profiles-v2')).toBe('[]');
-    expect(localStorage.getItem('ai4figure-remembered-secrets-v2')).toBe('[]');
-    expect((await loadCredentialVault()).credentials).toEqual([]);
+    const remembered = credential('remembered');
+    localStorage.setItem('ai4figure-remembered-profiles-v2', JSON.stringify([{ ...remembered, apiKey: undefined }]));
+    localStorage.setItem('ai4figure-remembered-secrets-v2', JSON.stringify([{ credentialId: remembered.id, apiKey: remembered.apiKey }]));
+    localStorage.setItem('ai4figure-remembered-vault-v3', JSON.stringify({ version: 3, revision: 3, clearFence: 'initial', credentials: [remembered], selectedId: remembered.id }));
+    localStorage.setItem('ai4figure-credential-clear-fence-v3', 'initial');
+    localStorage.setItem(`ai4figure-credential-tombstone-v3:${remembered.id}`, 'initial');
+
+    const restored = await loadCredentialVault();
+    expect(restored.credentials).toEqual([]);
+    expect(restored.notice).toMatch(/v2\/v3.*不会迁移/);
+
+    await clearCredentialVault(restored.revision);
+    expect([...localStorage.values.keys()].filter((key) => key.startsWith('ai4figure-') && key !== 'ai4figure-credential-vault-pulse-v4')).toEqual([]);
+    expect((await loadCredentialVault()).notice).toBeUndefined();
   });
 
-  it('rejects with a resumable partial-clear error when legacy v2 secrets cannot be erased', async () => {
+  it('rejects with a resumable partial-clear error when an unreleased v2/v3 secret cannot be erased', async () => {
     const { localStorage } = installStorage();
     const remembered = credential('remembered');
     const saved = await saveCredentialVault([remembered], remembered.id);
-    localStorage.values.set('ai4figure-remembered-profiles-v2', JSON.stringify([{ ...remembered, apiKey: undefined }]));
     localStorage.values.set('ai4figure-remembered-secrets-v2', JSON.stringify([{ credentialId: remembered.id, apiKey: remembered.apiKey }]));
-    localStorage.failWhen = (key, value) => (key === 'ai4figure-remembered-profiles-v2' || key === 'ai4figure-remembered-secrets-v2') && value === '[]';
+    localStorage.failRemoveWhen = (key) => key === 'ai4figure-remembered-secrets-v2';
     const failure = await clearCredentialVault(saved.revision).then(() => undefined, (error: unknown) => error);
     expect(failure).toBeInstanceOf(CredentialVaultPartialClearError);
     expect(localStorage.getItem('ai4figure-remembered-secrets-v2')).toContain(remembered.apiKey);
     const partialRevision = (failure as CredentialVaultPartialClearError).revision;
 
-    localStorage.failWhen = undefined;
+    localStorage.failRemoveWhen = undefined;
     await expect(clearCredentialVault(partialRevision)).resolves.toMatchObject({ revision: partialRevision + 1 });
-    expect(localStorage.getItem('ai4figure-remembered-profiles-v2')).toBe('[]');
-    expect(localStorage.getItem('ai4figure-remembered-secrets-v2')).toBe('[]');
+    expect(localStorage.getItem('ai4figure-remembered-secrets-v2')).toBeNull();
   });
 
   it('rejects partial clear when a v1 secret payload cannot be removed, then succeeds on retry', async () => {
@@ -1442,17 +1089,6 @@ describe('credential vault persistence', () => {
     await clearCredentialVault(partialRevision);
     expect(localStorage.getItem('figure-review-model-vault-v1')).toBeNull();
     expect(localStorage.getItem('figure-review-selected-model-v1')).toBeNull();
-  });
-
-  it('does not resurrect older v2 remembered keys after a v3 clear fence', async () => {
-    const { localStorage } = installStorage();
-    const old = credential('remembered');
-    localStorage.setItem('ai4figure-credential-clear-fence-v3', 'cleared-fence');
-    localStorage.setItem('ai4figure-remembered-profiles-v2', JSON.stringify([{ ...old, apiKey: undefined }]));
-    localStorage.setItem('ai4figure-remembered-secrets-v2', JSON.stringify([{ credentialId: old.id, apiKey: old.apiKey }]));
-    const restored = await loadCredentialVault();
-    expect(restored.credentials).toEqual([]);
-    expect(localStorage.getItem('ai4figure-remembered-secrets-v2')).toContain(old.apiKey);
   });
 
   it('allows only one of two concurrent writes from the same revision to commit', async () => {
@@ -1493,60 +1129,35 @@ describe('credential vault persistence', () => {
     expect((await loadCredentialVault()).credentials).toEqual([]);
   });
 
-  it('migrates and fully normalizes untrusted v3 local vault records', async () => {
+  it('migrates and fully normalizes untrusted v1 local vault records', async () => {
     const { localStorage } = installStorage();
     const unsafe = { ...credential('remembered'), endpoint: 'http://localhost:3000/v1', verifiedAt: 'not-a-date', createdAt: 'bad', updatedAt: 'bad' };
-    localStorage.setItem('ai4figure-remembered-vault-v3', JSON.stringify({
-      version: 3,
-      revision: 7,
-      clearFence: 'initial',
-      credentials: [unsafe, unsafe],
-      selectedId: unsafe.id,
-    }));
+    localStorage.setItem('figure-review-model-vault-v1', JSON.stringify([unsafe]));
     const restored = await loadCredentialVault();
     expect(restored.credentials).toHaveLength(1);
-    expect(restored.credentials[0]).toMatchObject({ endpoint: null, verifiedAt: undefined });
+    expect(restored.credentials[0]).toMatchObject({ endpoint: null, verifiedAt: undefined, secretPersistence: 'session' });
     expect(Number.isNaN(Date.parse(restored.credentials[0].createdAt))).toBe(false);
-    expect(localStorage.getItem('ai4figure-remembered-vault-v3')).toContain(unsafe.apiKey);
+    expect(localStorage.getItem('figure-review-model-vault-v1')).toContain(unsafe.apiKey);
   });
 
-  it('migrates coexisting v2 remembered and v1 session sources without dropping either', async () => {
-    const { localStorage } = installStorage();
-    const remembered = credential('remembered', 'credential-1');
-    const legacy = credential('remembered', 'credential-2');
-    localStorage.setItem('ai4figure-remembered-profiles-v2', JSON.stringify([{ ...remembered, apiKey: undefined }]));
-    localStorage.setItem('ai4figure-remembered-secrets-v2', JSON.stringify([{ credentialId: remembered.id, apiKey: remembered.apiKey }]));
-    localStorage.setItem('figure-review-model-vault-v1', JSON.stringify([legacy]));
-    const restored = await loadCredentialVault();
-    expect(restored.credentials.map((entry) => entry.id).sort()).toEqual(['credential-1', 'credential-2']);
-    expect(localStorage.getItem('ai4figure-remembered-profiles-v2')).toContain(remembered.id);
-    expect(localStorage.getItem('figure-review-model-vault-v1')).toContain(legacy.apiKey);
-  });
-
-  it('keeps the reset path available when the old local vault is corrupt', async () => {
+  it('keeps the reset path available when an unreleased local vault copy is corrupt', async () => {
     const { localStorage } = installStorage();
     localStorage.setItem('ai4figure-remembered-vault-v3', '{broken');
     const restored = await loadCredentialVault();
     expect(restored.credentials).toEqual([]);
-    expect(restored.notice).toMatch(/损坏/);
+    expect(restored.notice).toMatch(/v2\/v3/);
     await expect(clearCredentialVault(restored.revision)).resolves.toMatchObject({ revision: restored.revision + 1 });
+    expect(localStorage.getItem('ai4figure-remembered-vault-v3')).toBeNull();
   });
 
-  it('recovers a malformed IndexedDB record from a valid legacy vault without deleting the only good copy first', async () => {
-    const { localStorage } = installStorage();
-    const remembered = credential('remembered');
-    localStorage.setItem('ai4figure-remembered-vault-v3', JSON.stringify({
-      version: 3,
-      revision: 4,
-      clearFence: 'initial',
-      credentials: [remembered],
-      selectedId: remembered.id,
-    }));
+  it('isolates a malformed IndexedDB record and lets an explicit clear reset it', async () => {
+    installStorage();
     await putRawPersistent({ kind: 'ai4figure-credential-vault-v4', revision: 'broken', credentials: [] });
     const restored = await loadCredentialVault();
-    expect(restored.credentials).toHaveLength(1);
-    expect(restored.credentials[0].apiKey).toBe(remembered.apiKey);
-    expect(restored.revision).toBe(4);
-    expect(localStorage.getItem('ai4figure-remembered-vault-v3')).toContain(remembered.apiKey);
+    expect(restored.credentials).toEqual([]);
+    expect(restored.revision).toBe(0);
+    expect(restored.notice).toMatch(/已损坏并被隔离/);
+    await expect(clearCredentialVault(restored.revision)).resolves.toMatchObject({ revision: 1 });
+    expect((await loadCredentialVault()).notice).toBeUndefined();
   });
 });
