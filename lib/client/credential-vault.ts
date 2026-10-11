@@ -422,15 +422,17 @@ async function readPersistent() {
   }
 }
 
+// The default selection is deliberately not compared: a selection-only change
+// must not create a revision, because every other tab fails closed (aborting
+// its analysis) on any newer revision. The hint is refreshed with the next
+// real write instead.
 function samePersistentState(
   current: PersistentVault,
   credentials: ModelCredential[],
-  selectedId: string,
   sessionBarriers: Array<{ id: string; token: string }>,
   sessionBarrierAll?: string,
 ) {
-  return current.selectedId === selectedId
-    && JSON.stringify(current.credentials) === JSON.stringify(credentials)
+  return JSON.stringify(current.credentials) === JSON.stringify(credentials)
     && JSON.stringify(current.sessionBarriers) === JSON.stringify(sessionBarriers)
     && current.sessionBarrierAll === sessionBarrierAll;
 }
@@ -468,7 +470,12 @@ async function commitPersistent(
           tx.abort();
           return;
         }
-        const normalizedSelection = credentials.some((credential) => credential.id === selectedId) ? selectedId : credentials[0]?.id || '';
+        // vault.selectedId is only the default for tabs without their own
+        // selection. A tab selecting a session credential keeps the existing
+        // default rather than resetting it to the first remembered entry.
+        const normalizedSelection = credentials.some((credential) => credential.id === selectedId)
+          ? selectedId
+          : credentials.some((credential) => credential.id === decoded.vault.selectedId) ? decoded.vault.selectedId : credentials[0]?.id || '';
         const rememberedIds = new Set(credentials.map((credential) => credential.id));
         const nextRevision = decoded.vault.revision + 1;
         const sessionBarriers = new Map((markCleared ? [] : barrierState?.sessionBarriers ?? decoded.vault.sessionBarriers)
@@ -485,7 +492,7 @@ async function commitPersistent(
         const nextSessionBarrierAll = markCleared ? undefined : barrierState?.sessionBarrierAll ?? decoded.vault.sessionBarrierAll;
         const metadataChanged = JSON.stringify(nextSessionBarriers) !== JSON.stringify(decoded.vault.sessionBarriers)
           || nextSessionBarrierAll !== decoded.vault.sessionBarrierAll;
-        if (!forceRevision && !metadataChanged && samePersistentState(decoded.vault, credentials, normalizedSelection, nextSessionBarriers, nextSessionBarrierAll)) {
+        if (!forceRevision && !metadataChanged && samePersistentState(decoded.vault, credentials, nextSessionBarriers, nextSessionBarrierAll)) {
           result = { revision: decoded.vault.revision, clearRevision: decoded.vault.clearRevision, changed: false };
           return;
         }
@@ -657,7 +664,9 @@ function reconcileLegacyV1SessionSource(currentRaw: string | null) {
       .filter(([id]) => retainedIds.has(id))
       .map(([id, authorization]) => ({ id, ...authorization }));
     const currentSelection = window.sessionStorage.getItem(SELECTION_KEY) || '';
-    const selectedId = retained.some((credential) => credential.id === currentSelection)
+    // Only a withdrawn legacy entry loses the selection; a remembered choice
+    // (validated against the vault on load) is kept.
+    const selectedId = currentSelection && !derivedIds.has(currentSelection)
       ? currentSelection
       : retained[0]?.id || '';
     window.sessionStorage.setItem(SESSION_PROFILES_KEY, JSON.stringify(profiles(retained)));
@@ -827,6 +836,7 @@ function migrateV1ToSession(vault: PersistentVault, operationGeneration: number,
   if (!raw) return sourceNotice;
   const sourceFingerprint = legacyRawFingerprint(raw);
   const before = snapshot(window.sessionStorage, SESSION_KEYS);
+  let barrierNotice: string | undefined;
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) throw new Error('invalid legacy vault');
@@ -852,18 +862,30 @@ function migrateV1ToSession(vault: PersistentVault, operationGeneration: number,
       ...authorizedCurrent.map((credential) => credential.id),
       ...vault.credentials.map((credential) => credential.id),
     ]);
-    const legacyAdditions = migrated.filter((credential) => !authoritativeIds.has(credential.id));
+    const candidates = migrated.filter((credential) => !authoritativeIds.has(credential.id));
+    // Barriers are per ID: a deleted or replaced legacy entry stays withheld,
+    // but it must not take the user's other legacy configurations with it.
+    const acceptedById = new Map(authorizedSessionCredentials(vault, candidates, authorizations)
+      .map((credential) => [credential.id, JSON.stringify(credential)]));
+    const legacyAdditions = candidates.filter((credential) => acceptedById.get(credential.id) === JSON.stringify(credential));
+    const blockedCount = candidates.length - legacyAdditions.length;
+    barrierNotice = blockedCount
+      ? `${blockedCount} 个旧版模型配置与新版删除屏障冲突（已在新版中删除或替换）；为避免恢复已删除的密钥，它们未被重新载入，其余配置不受影响。`
+      : undefined;
+    if (blockedCount && !legacyAdditions.length) return [sourceNotice, barrierNotice].filter(Boolean).join(' ');
     const combined = [...authorizedCurrent, ...legacyAdditions];
-    const accepted = authorizedSessionCredentials(vault, combined, authorizations);
-    const acceptedById = new Map(accepted.map((credential) => [credential.id, JSON.stringify(credential)]));
-    if (legacyAdditions.some((credential) => acceptedById.get(credential.id) !== JSON.stringify(credential))) {
-      return '旧版模型配置与新版删除屏障冲突；为避免恢复已删除的密钥，旧版原始副本已保留，请清除全部密钥或重新添加该配置。';
-    }
     const currentSelection = window.sessionStorage.getItem(SELECTION_KEY) || '';
     const legacySelection = window.localStorage.getItem(LEGACY_SELECTION_KEY) || '';
-    const selectedId = combined.some((credential) => credential.id === currentSelection)
+    // A remembered selection lives in the vault, not in `combined`; keep it
+    // instead of reverting the tab to a legacy credential on every load.
+    const currentSelectionValid = combined.some((credential) => credential.id === currentSelection)
+      || vault.credentials.some((credential) => credential.id === currentSelection);
+    const vaultSelectionValid = vault.credentials.some((credential) => credential.id === vault.selectedId);
+    const selectedId = currentSelectionValid
       ? currentSelection
-      : combined.some((credential) => credential.id === legacySelection) ? legacySelection : combined[0]?.id || '';
+      : vaultSelectionValid
+        ? ''
+        : combined.some((credential) => credential.id === legacySelection) ? legacySelection : combined[0]?.id || '';
     const priorSource = readLegacyV1SessionSource();
     if (priorSource.corrupt) throw new Error('invalid legacy v1 session source');
     const migratedById = new Map(migrated.map((credential) => [credential.id, JSON.stringify(credential)]));
@@ -898,11 +920,11 @@ function migrateV1ToSession(vault: PersistentVault, operationGeneration: number,
     const followUpNotice = migrateV1ToSession(vault, operationGeneration, attempt + 1);
     return [sourceNotice, currentRaw === null
       ? '迁移期间检测到另一个标签页清除了旧版密钥；清除操作已优先，旧密钥未被恢复。'
-      : '迁移期间检测到另一个标签页更新了旧版模型配置；旧快照已隔离并从新来源重新核对。', followUpNotice]
+      : '迁移期间检测到另一个标签页更新了旧版模型配置；旧快照已隔离并从新来源重新核对。', followUpNotice ?? barrierNotice]
       .filter(Boolean)
       .join(' ');
   }
-  return [sourceNotice, '旧版长期密钥已迁移并复制到当前会话。由于 localStorage 不支持原子条件删除，原始副本暂时保留；关闭旧版标签页后可用“清除所有密钥”彻底清理。']
+  return [sourceNotice, '旧版长期密钥已迁移并复制到当前会话。由于 localStorage 不支持原子条件删除，原始副本暂时保留；关闭旧版标签页后可用“清除所有密钥”彻底清理。', barrierNotice]
     .filter(Boolean)
     .join(' ');
 }
@@ -1094,7 +1116,9 @@ async function saveCredentialVaultInternal(
     window.sessionStorage.setItem(SESSION_PROFILES_KEY, JSON.stringify(profiles(session)));
     window.sessionStorage.setItem(SESSION_SECRETS_KEY, JSON.stringify(secrets(session)));
     window.sessionStorage.setItem(SESSION_BLOCKED_AUTHORIZATIONS_KEY, JSON.stringify(blockedAuthorizations));
-    window.sessionStorage.setItem(SELECTION_KEY, session.some((credential) => credential.id === selectedId) ? selectedId : '');
+    // Selection is per tab, remembered or not: another tab's choice must never
+    // switch this tab's model.
+    window.sessionStorage.setItem(SELECTION_KEY, [...session, ...remembered].some((credential) => credential.id === selectedId) ? selectedId : '');
     writeLegacyV1SessionSource(legacyRawFingerprint(legacyV1Snapshot.vault), retainedLegacyV1DerivedIds);
     const bridgedV1Snapshot = readLegacyV1Snapshot();
     assertOperationCurrent(operationGeneration);

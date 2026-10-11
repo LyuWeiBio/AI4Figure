@@ -115,4 +115,28 @@ describe('local production runtime', () => {
       if (watchedPid && alive(watchedPid)) process.kill(watchedPid, 'SIGKILL');
     }
   }, 10_000);
+
+  it('ignores OS and editor junk files in the source fingerprint', async () => {
+    const { fingerprintSource } = await import('@/scripts/build-fingerprint.mjs');
+    const before = fingerprintSource().digest;
+    const junk = [join(process.cwd(), 'public', '.DS_Store'), join(process.cwd(), 'lib', '.credential-limits.ts.swp')];
+    try {
+      for (const file of junk) writeFileSync(file, 'junk');
+      expect(fingerprintSource().digest).toBe(before);
+    } finally {
+      for (const file of junk) rmSync(file, { force: true });
+    }
+  });
+
+  it('computes the same source fingerprint under different locales', () => {
+    const moduleUrl = pathToFileURL(join(process.cwd(), 'scripts', 'build-fingerprint.mjs')).href;
+    const source = `const { fingerprintSource } = await import(process.argv[1]); process.stdout.write(fingerprintSource().digest);`;
+    const digestUnder = (locale: string) => spawnSync(process.execPath, ['--input-type=module', '--eval', source, moduleUrl], {
+      encoding: 'utf8',
+      env: { ...process.env, LANG: locale, LC_ALL: locale },
+    }).stdout;
+    const english = digestUnder('en_US.UTF-8');
+    expect(english).toMatch(/^[0-9a-f]{64}$/);
+    expect(digestUnder('cs_CZ.UTF-8')).toBe(english);
+  });
 });

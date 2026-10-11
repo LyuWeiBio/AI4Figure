@@ -19,6 +19,19 @@ function abortError() {
   return new DOMException('Aborted', 'AbortError');
 }
 
+const FILE_CHANGED_MESSAGE = '文件在选择后已被修改或移动，请重新选择图片。';
+const DECODE_FAILED_MESSAGE = '浏览器无法解码这张图片（文件可能已损坏或不完整），请重新导出为 PNG 或 JPG。';
+
+// Browser failures arrive as DOMExceptions with English text; show the cause in
+// the UI's language and keep aborts intact for the callers' cancel handling.
+function userFacingImageError(error: unknown) {
+  if (error instanceof DOMException) {
+    if (error.name === 'AbortError') return error;
+    return new Error(error.name === 'NotReadableError' || error.name === 'NotFoundError' ? FILE_CHANGED_MESSAGE : DECODE_FAILED_MESSAGE);
+  }
+  return error instanceof Error ? error : new Error(DECODE_FAILED_MESSAGE);
+}
+
 function throwIfAborted(signal?: AbortSignal) {
   if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : abortError();
 }
@@ -140,7 +153,12 @@ export async function inspectFigure(file: File, signal?: AbortSignal) {
   throwIfAborted(signal);
   if (!SUPPORTED_TYPES.includes(file.type as (typeof SUPPORTED_TYPES)[number])) throw new Error('请上传 PNG、JPG 或 WebP 格式的 Figure。');
   if (file.size > MAX_INPUT_BYTES) throw new Error('图片超过 15 MB，请先导出更小的截图。');
-  const prefix = new Uint8Array(await file.slice(0, Math.min(file.size, 1_050_000)).arrayBuffer());
+  let prefix: Uint8Array;
+  try {
+    prefix = new Uint8Array(await file.slice(0, Math.min(file.size, 1_050_000)).arrayBuffer());
+  } catch (error) {
+    throw userFacingImageError(error);
+  }
   throwIfAborted(signal);
   const size = dimensions(file.type, prefix);
   if (!size) throw new Error('图片内容损坏、格式声明不一致，或尺寸头无法读取。请重新导出。');
@@ -176,7 +194,9 @@ export async function prepareFigure(file: File, signal?: AbortSignal): Promise<P
     } catch {
       throwIfAborted(signal);
       if (Math.max(originalWidth, originalHeight) > TARGET_SIDE) {
-        throw new Error('当前浏览器无法安全地降采样这张大图，请先将最长边缩小到 2800 px。');
+        // Browsers report corrupt data and allocation failures alike, so do
+        // not claim to know which one happened.
+        throw new Error('浏览器无法解码或降采样这张图片（文件可能已损坏，或图片过大），请重新导出或将最长边缩小到 2800 px 后重试。');
       }
       try {
         bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
@@ -219,8 +239,7 @@ export async function prepareFigure(file: File, signal?: AbortSignal): Promise<P
     }
     throw new Error('图片重编码后仍超过 4.5 MB，请先裁剪空白区域或降低原图尺寸。');
   } catch (error) {
-    if (error instanceof Error) throw error;
-    throw new Error('浏览器无法解码这张图片，请重新导出为 PNG 或 JPG。');
+    throw userFacingImageError(error);
   } finally {
     bitmap?.close();
   }

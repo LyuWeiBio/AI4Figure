@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
+import { createServer } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { acquireDistributionLock, distributionLockPath, distributionLockPort } from '@/scripts/distribution-lock.mjs';
 
@@ -146,4 +147,22 @@ describe('distribution build/runtime lock', () => {
     const recovered = await acquireDistributionLock(projectRoot, 'server');
     await recovered.release();
   }, 10_000);
+
+  it('does not blame another program when its own busy holder accepts but does not answer', async () => {
+    const projectRoot = root();
+    const port = distributionLockPort(projectRoot);
+    const sockets = new Set<import('node:net').Socket>();
+    const silent = createServer((socket) => { sockets.add(socket); });
+    await new Promise<void>((resolveListen) => silent.listen({ host: '127.0.0.1', port }, () => resolveListen()));
+    try {
+      await expect(acquireDistributionLock(projectRoot, 'build')).rejects.toThrow(/没有响应租约检查：可能是本项目正忙的构建或服务/);
+      const lockPath = distributionLockPath(projectRoot);
+      mkdirSync(dirname(lockPath), { recursive: true });
+      writeFileSync(lockPath, JSON.stringify({ kind: 'server', pid: process.pid, port, token: 'busy-holder' }));
+      await expect(acquireDistributionLock(projectRoot, 'build')).rejects.toThrow(/生产服务正在运行（进程 \d+），但暂时没有响应租约检查/);
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolveClose) => silent.close(() => resolveClose()));
+    }
+  }, 30_000);
 });

@@ -1160,4 +1160,49 @@ describe('credential vault persistence', () => {
     await expect(clearCredentialVault(restored.revision)).resolves.toMatchObject({ revision: 1 });
     expect((await loadCredentialVault()).notice).toBeUndefined();
   });
+
+  it('keeps model selection per tab without creating a vault revision', async () => {
+    const tabA = installStorage();
+    const first = credential('remembered', 'r1');
+    const second = credential('remembered', 'r2');
+    const saved = await saveCredentialVault([first, second], 'r2');
+    expect((await saveCredentialVault([first, second], 'r1', saved.revision)).revision).toBe(saved.revision);
+    expect((await loadCredentialVault()).selectedId).toBe('r1');
+
+    vi.stubGlobal('window', { sessionStorage: new MemoryStorage(), localStorage: tabA.localStorage });
+    expect((await saveCredentialVault([first, second], 'r2', saved.revision)).revision).toBe(saved.revision);
+    expect((await loadCredentialVault()).selectedId).toBe('r2');
+
+    vi.stubGlobal('window', { sessionStorage: tabA.sessionStorage, localStorage: tabA.localStorage });
+    const restoredA = await loadCredentialVault();
+    expect(restoredA.selectedId).toBe('r1');
+    expect(restoredA.revision).toBe(saved.revision);
+  });
+
+  it('keeps a remembered selection while v1 legacy credentials are still present', async () => {
+    const { localStorage } = installStorage();
+    localStorage.setItem('figure-review-model-vault-v1', JSON.stringify([credential('remembered', 'l1')]));
+    localStorage.setItem('figure-review-selected-model-v1', 'l1');
+    const first = await loadCredentialVault();
+    expect(first.selectedId).toBe('l1');
+    await saveCredentialVault([...first.credentials, credential('remembered', 'r1')], 'r1', first.revision);
+    expect((await loadCredentialVault()).selectedId).toBe('r1');
+
+    vi.stubGlobal('window', { sessionStorage: new MemoryStorage(), localStorage });
+    expect((await loadCredentialVault()).selectedId).toBe('r1');
+  });
+
+  it('withholds only the deleted v1 credential in later sessions', async () => {
+    const { localStorage } = installStorage();
+    localStorage.setItem('figure-review-model-vault-v1', JSON.stringify(['l1', 'l2', 'l3'].map((id) => credential('remembered', id))));
+    const first = await loadCredentialVault();
+    expect(first.credentials.map((entry) => entry.id).sort()).toEqual(['l1', 'l2', 'l3']);
+    await saveCredentialVault(first.credentials.filter((entry) => entry.id !== 'l1'), 'l2', first.revision);
+
+    vi.stubGlobal('window', { sessionStorage: new MemoryStorage(), localStorage });
+    const later = await loadCredentialVault();
+    expect(later.credentials.map((entry) => entry.id).sort()).toEqual(['l2', 'l3']);
+    expect(later.notice).toMatch(/1 个旧版模型配置与新版删除屏障冲突/);
+    expect([...window.sessionStorage.values.values()].join(' ')).not.toContain(credential('remembered', 'l1').apiKey);
+  });
 });

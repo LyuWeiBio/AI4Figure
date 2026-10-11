@@ -68,10 +68,14 @@ export function resolveProviderEndpoint(provider: ProviderId, value: string): st
   if (!trimmed) throw new Error('请填写 API Base URL。');
   const url = validatePublicHttpsUrl(trimmed);
   const pathname = url.pathname.replace(/\/$/, '');
+  // Built from origin + path rather than url.toString(): a bare trailing "?" or
+  // "#" leaves search/hash empty but would survive toString(), so the stored
+  // endpoint could never match what the server echoes back.
+  const base = `${url.origin}${pathname}`;
 
   if (provider === 'compatible') {
-    if (hasSuffix(pathname, 'responses') || hasSuffix(pathname, 'chat/completions')) return url.toString().replace(/\/$/, '');
-    return `${url.toString().replace(/\/$/, '')}/chat/completions`;
+    if (hasSuffix(pathname, 'responses') || hasSuffix(pathname, 'chat/completions')) return base;
+    return `${base}/chat/completions`;
   }
 
   if (!OFFICIAL_PROVIDER_HOSTS[provider].includes(url.hostname.toLowerCase())) {
@@ -83,6 +87,6 @@ export function resolveProviderEndpoint(provider: ProviderId, value: string): st
   if (suppliedFullEndpoint && suppliedFullEndpoint !== expectedSuffix) {
     throw new Error(`当前协议需要 /${expectedSuffix} 端点，但你填写的是 /${suppliedFullEndpoint}。`);
   }
-  if (suppliedFullEndpoint === expectedSuffix) return url.toString().replace(/\/$/, '');
-  return `${url.toString().replace(/\/$/, '')}/${expectedSuffix}`;
+  if (suppliedFullEndpoint === expectedSuffix) return base;
+  return `${base}/${expectedSuffix}`;
 }

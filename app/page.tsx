@@ -2,6 +2,7 @@
 /* eslint-disable @next/next/no-img-element -- previews are user-supplied blob/data URLs */
 
 import { ChangeEvent, DragEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { API_KEY_CHARACTER_MESSAGE, API_KEY_PATTERN } from '@/lib/credential-limits';
 import { PROVIDERS, resolveProviderEndpoint } from '@/lib/provider-config';
 import { ApiRequestError, consumeAnalysisStream, requestConnectionValidation } from '@/lib/client/api';
 import { commitCredentialVersioned, normalizeCredentialSnapshotSelection, shouldApplyCredentialSnapshot, type CommitResult } from '@/lib/client/credential-state';
@@ -53,6 +54,11 @@ type WorkspaceConflictState = {
   authoritativeRevision: number;
   failureMessage: string;
 };
+
+// Another tab's report must not replace a figure, legend or analysis that is
+// still being prepared here. The tab's workspace revision is left untouched, so
+// a report this tab produces later goes through the normal conflict prompt.
+const DEFERRED_REMOTE_WORKSPACE_MESSAGE = '另一个标签页已保存新的分析报告；为保留当前输入与进行中的分析，本页暂未切换。生成本页报告时会请你选择保留哪一份，或刷新后查看。';
 
 function confidenceClass(value: Confidence) {
   return value === '高' ? 'confidence-high' : value === '低' ? 'confidence-low' : 'confidence-mid';
@@ -219,6 +225,7 @@ function CredentialSettings({
       const parsedContextTokens = Number(contextTokens);
       const parsedMaxOutputTokens = Number(maxOutputTokens);
       if (trimmedKey.length < 8) throw new Error('API Key 格式过短，请检查后重试。');
+      if (!API_KEY_PATTERN.test(trimmedKey)) throw new Error(API_KEY_CHARACTER_MESSAGE);
       if (!trimmedModel) throw new Error('请填写模型 ID。');
       if (!Number.isInteger(parsedContextTokens) || parsedContextTokens < 32_768 || parsedContextTokens > 2_000_000) throw new Error('上下文预算需为 32,768–2,000,000 tokens。');
       if (!Number.isInteger(parsedMaxOutputTokens) || parsedMaxOutputTokens < 2_048 || parsedMaxOutputTokens > 131_072) throw new Error('最大输出需为 2,048–131,072 tokens。');
@@ -372,7 +379,7 @@ function CredentialSettings({
   };
 
   const remove = async (credential: ModelCredential) => {
-    if (!window.confirm(`删除“${credential.label}”？报告正文会保留，但之后的图像对照需要重新添加配置。`)) return;
+    if (!window.confirm(`删除“${credential.label}”？报告正文会保留；之后的图像对照可改用其他已保存的模型。`)) return;
     setMessage(null);
     setSaving(true);
     try {
@@ -443,8 +450,8 @@ function CredentialSettings({
             <label><span>API Base URL</span><input type="url" value={endpoint} onChange={(event) => { setEndpoint(event.target.value); invalidateVerification(); }} placeholder="请输入提供商给你的 HTTPS Base URL" required /><small>{PROVIDERS[provider].endpointHint}。内置协议只允许对应官方域名；自定义网关请选“OpenAI 兼容协议”并通过本地环境变量显式放行。验证和分析时 Key 会发送到该地址。</small></label>
             <div className="form-row three advanced-controls">
               <label><span>推理参数</span><select value={reasoningEffort} onChange={(event) => { setReasoningEffort(event.target.value as ReasoningEffort); invalidateVerification(); }}>{REASONING_OPTIONS.map((option) => <option value={option.value} key={option.value}>{option.label}</option>)}</select></label>
-              <label><span>上下文预算</span><input type="number" min="32768" max="2000000" step="1024" value={contextTokens} onChange={(event) => { setContextTokens(event.target.value); invalidateVerification(); }} /><small>tokens；用于裁剪图注与复核材料，不能突破模型自身窗口。</small></label>
-              <label><span>最大输出</span><input type="number" min="2048" max="131072" step="1024" value={maxOutputTokens} onChange={(event) => { setMaxOutputTokens(event.target.value); invalidateVerification(); }} /><small>首轮实际最多使用 8,000 tokens，避免超长等待和截断。</small></label>
+              <label><span>上下文预算</span><input type="number" min="32768" max="2000000" step="1" value={contextTokens} onChange={(event) => { setContextTokens(event.target.value); invalidateVerification(); }} /><small>tokens；用于裁剪图注与复核材料，不能突破模型自身窗口。</small></label>
+              <label><span>最大输出</span><input type="number" min="2048" max="131072" step="1" value={maxOutputTokens} onChange={(event) => { setMaxOutputTokens(event.target.value); invalidateVerification(); }} /><small>首轮实际最多使用 8,000 tokens，避免超长等待和截断。</small></label>
             </div>
             <p className="control-note">{provider === 'kimi' ? 'K3 的 minimal/low 会映射为 low，medium/high 映射为 high，xhigh/max 映射为 max。k3 最高 1,048,576 tokens 取决于会员档位；k3-256k 固定为 262,144。' : '思考强度会转换为各提供商的原生参数（OpenAI 与兼容协议的 Max 按 XHigh 发送）；若所选模型不支持该等级，连通性验证会返回明确错误。'}</p>
             <label><span>API Key</span><div className="key-field"><input type={showKey ? 'text' : 'password'} autoComplete="new-password" spellCheck={false} value={apiKey} onChange={(event) => { setApiKey(event.target.value); invalidateVerification(); }} placeholder={`${PROVIDERS[provider].keyPrefix}••••••••••••••••`} required /><button type="button" onClick={() => setShowKey((value) => !value)}>{showKey ? '隐藏' : '显示'}</button></div><small>验证会识别一张随机小图并校验 JSON，可能计入少量额度。服务端不持久保存 Key。</small></label>
@@ -468,6 +475,7 @@ function Intake({
   onOpenSettings,
   onReport,
   credentialEpoch,
+  onDraftActiveChange,
 }: {
   credentials: ModelCredential[];
   credentialReady: boolean;
@@ -477,6 +485,7 @@ function Intake({
   onOpenSettings: () => void;
   onReport: (report: FigureReport, previewUrl: string, credentialId: string) => void;
   credentialEpoch: number;
+  onDraftActiveChange: (active: boolean) => void;
 }) {
   const [figure, setFigure] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState('');
@@ -493,6 +502,13 @@ function Intake({
   const requestRef = useRef<AbortController | null>(null);
   const generationRef = useRef(0);
   const selectionGateRef = useRef(createLatestOperationGate());
+  const draftActive = analyzing || selecting || Boolean(figure) || legend.trim() !== '';
+
+  useEffect(() => {
+    onDraftActiveChange(draftActive);
+  }, [draftActive, onDraftActiveChange]);
+
+  useEffect(() => () => onDraftActiveChange(false), [onDraftActiveChange]);
 
   useEffect(() => {
     const selectionGate = selectionGateRef.current;
@@ -629,7 +645,12 @@ function Intake({
   const selected = credentials.find((item) => item.id === selectedCredential);
   const toggleReviewCredential = (id: string) => {
     if (id === selectedCredential) return;
-    setReviewIds((current) => current.includes(id) ? current.filter((item) => item !== id) : current.length < 2 ? [...current, id] : current);
+    setReviewIds((current) => {
+      // Deleted or now-primary configurations must not keep occupying the two
+      // reviewer slots invisibly.
+      const valid = current.filter((item) => item !== selectedCredential && credentials.some((credential) => credential.id === item));
+      return valid.includes(id) ? valid.filter((item) => item !== id) : valid.length < 2 ? [...valid, id] : valid;
+    });
   };
   const elapsedLabel = `${String(Math.floor(elapsedSeconds / 60)).padStart(2, '0')}:${String(elapsedSeconds % 60).padStart(2, '0')}`;
 
@@ -662,7 +683,7 @@ function Intake({
           <div className="model-picker-heading"><span className="step-index">3</span><div><strong>选择模型</strong><small>密钥默认仅当前会话保存</small></div><button type="button" disabled={analyzing} onClick={onOpenSettings}>设置</button></div>
           <div className="analysis-mode-toggle"><button type="button" disabled={analyzing} aria-pressed={!reviewMode} className={!reviewMode ? 'active' : ''} onClick={() => setReviewMode(false)}>单模型</button><button type="button" disabled={analyzing} aria-pressed={reviewMode} className={reviewMode ? 'active' : ''} onClick={() => setReviewMode(true)}>多模型复核</button></div>
           {credentials.length ? (
-            <div className="select-wrap"><select value={selectedCredential} disabled={analyzing || !credentialReady} onChange={(event) => { const id = event.target.value; setReviewIds((current) => current.filter((item) => item !== id)); void onSelectCredential(id); }}>{credentials.map((credential) => <option value={credential.id} key={credential.id}>{credential.label} · {credential.model}</option>)}</select><span>⌄</span></div>
+            <div className="select-wrap"><select aria-label={reviewMode ? '选择主模型' : '选择模型'} value={selectedCredential} disabled={analyzing || !credentialReady} onChange={(event) => { const id = event.target.value; setReviewIds((current) => current.filter((item) => item !== id)); void onSelectCredential(id); }}>{credentials.map((credential) => <option value={credential.id} key={credential.id}>{credential.label} · {credential.model}</option>)}</select><span aria-hidden="true">⌄</span></div>
           ) : (
             <button className="empty-model-button" type="button" onClick={onOpenSettings}><b>＋</b><span><strong>添加第一个模型配置</strong><small>支持 OpenAI、Claude、Gemini、Kimi 与兼容端点</small></span></button>
           )}
@@ -697,7 +718,9 @@ function PanelCard({ panel }: { panel: FigurePanel }) {
 
 function ReproductionReview({
   referenceImage,
-  credential,
+  credentials,
+  originalCredentialId,
+  defaultCredentialId,
   credentialReady,
   canUseCredentials,
   value,
@@ -705,7 +728,9 @@ function ReproductionReview({
   credentialEpoch,
 }: {
   referenceImage: string;
-  credential?: ModelCredential;
+  credentials: ModelCredential[];
+  originalCredentialId: string;
+  defaultCredentialId: string;
   credentialReady: boolean;
   canUseCredentials: () => boolean;
   value: ComparisonWorkspace;
@@ -713,6 +738,17 @@ function ReproductionReview({
   credentialEpoch: number;
 }) {
   const [preparing, setPreparing] = useState(false);
+  const [chosenCredentialId, setChosenCredentialId] = useState('');
+  // Session keys end with the tab and re-added keys get new IDs, so the model
+  // that wrote the report may be gone. The user then picks another saved
+  // model explicitly; the label below always names the model that will run.
+  const originalAvailable = credentials.some((item) => item.id === originalCredentialId);
+  const comparisonCredentialId = credentials.some((item) => item.id === chosenCredentialId)
+    ? chosenCredentialId
+    : originalAvailable
+      ? originalCredentialId
+      : credentials.some((item) => item.id === defaultCredentialId) ? defaultCredentialId : credentials[0]?.id || '';
+  const credential = credentials.find((item) => item.id === comparisonCredentialId);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [phaseMessage, setPhaseMessage] = useState('');
@@ -830,7 +866,10 @@ function ReproductionReview({
         <article className={!value.candidateImage ? 'empty' : ''}><header><span>复现图</span><strong>{value.candidateName || '当前版本'}</strong></header>{value.candidateImage ? <img src={value.candidateImage} alt="待比对的复现 Figure" /> : <button type="button" disabled={preparing || loading} onClick={() => inputRef.current?.click()}><b>＋</b><span>{preparing ? '正在处理图片…' : '上传复现图'}</span><small>PNG、JPG、WEBP</small></button>}<input ref={inputRef} type="file" accept="image/png,image/jpeg,image/webp" disabled={preparing || loading} hidden onChange={(event) => { void chooseCandidate(event.target.files?.[0]); event.target.value = ''; }} />{value.candidateImage && <button className="replace-candidate" type="button" disabled={preparing || loading} onClick={() => inputRef.current?.click()}>更换图片</button>}</article>
       </div>
       {error && <div className="analysis-error" role="alert">{error}</div>}
-      {!credential?.endpoint && <div className="analysis-error" role="alert">生成本报告时使用的模型配置已删除、会话密钥已过期，或端点需要修复。请打开模型设置修复后再对照。</div>}
+      {credentials.length > 0 && <label className="compare-model-picker"><span>对照模型</span><div className="select-wrap"><select value={comparisonCredentialId} disabled={loading || preparing} onChange={(event) => setChosenCredentialId(event.target.value)}>{credentials.map((item) => <option value={item.id} key={item.id}>{item.label} · {item.model}{item.id === originalCredentialId ? '（生成本报告的模型）' : ''}</option>)}</select><span aria-hidden="true">⌄</span></div></label>}
+      {!originalAvailable && (credentials.length
+        ? <p className="control-note compare-model-note">生成本报告时使用的模型配置已删除或会话已结束；对照将使用上方所选模型，请确认后再开始。</p>
+        : <div className="analysis-error" role="alert">没有可用的模型配置：生成本报告时使用的配置已删除、会话密钥已过期或端点需要修复。请在模型设置中添加后再对照。</div>)}
       {phaseMessage && <div className="analysis-stage" role="status" aria-live="polite"><span>{phaseMessage}</span></div>}
       <div className="compare-actions"><button className="compare-button" type="button" disabled={!value.candidateImage || loading || preparing || !credential?.endpoint || !credentialReady} onClick={compare}>{loading ? <><i className="spinner" /> 正在比较两张图片…</> : !credentialReady ? '正在核对模型配置' : '开始对照'}</button>{loading && <button className="cancel-analysis" type="button" onClick={cancel}>取消对照</button>}</div>
 
@@ -844,7 +883,7 @@ function ReproductionReview({
   );
 }
 
-function ReportWorkspace({ workspace, credential, credentialReady, canUseCredentials, credentialEpoch, onWorkspaceChange, onNew, onSettings }: { workspace: WorkspaceRecord; credential?: ModelCredential; credentialReady: boolean; canUseCredentials: () => boolean; credentialEpoch: number; onWorkspaceChange: (patch: Partial<WorkspaceRecord>) => void; onNew: () => void; onSettings: () => void }) {
+function ReportWorkspace({ workspace, credentials, defaultCredentialId, credentialReady, canUseCredentials, credentialEpoch, onWorkspaceChange, onNew, onSettings }: { workspace: WorkspaceRecord; credentials: ModelCredential[]; defaultCredentialId: string; credentialReady: boolean; canUseCredentials: () => boolean; credentialEpoch: number; onWorkspaceChange: (patch: Partial<WorkspaceRecord>) => void; onNew: () => void; onSettings: () => void }) {
   const { report, referenceImage: previewUrl, activeTab: tab } = workspace;
   const [codeLanguage, setCodeLanguage] = useState<'python' | 'r'>('python');
   const [copyState, setCopyState] = useState('复制完整分析');
@@ -1021,7 +1060,8 @@ function ReportWorkspace({ workspace, credential, credentialReady, canUseCredent
             </>
           )}
 
-          {tab === 'compare' && <ReproductionReview key={report.meta.generated_at} referenceImage={previewUrl} credential={credential} credentialReady={credentialReady} canUseCredentials={canUseCredentials} credentialEpoch={credentialEpoch} value={workspace.comparison} onChange={(comparison) => updateWorkspace({ comparison })} />}
+          {/* Stays mounted while hidden: unmounting would abort a running comparison whenever the user (or another tab) switches report tabs. */}
+          <div hidden={tab !== 'compare'}><ReproductionReview key={report.meta.generated_at} referenceImage={previewUrl} credentials={credentials} originalCredentialId={workspace.credentialId} defaultCredentialId={defaultCredentialId} credentialReady={credentialReady} canUseCredentials={canUseCredentials} credentialEpoch={credentialEpoch} value={workspace.comparison} onChange={(comparison) => updateWorkspace({ comparison })} /></div>
         </div>
       </div>
     </main>
@@ -1046,6 +1086,7 @@ export default function Home() {
   const pendingCredentialSelectionRef = useRef<string | null>(null);
   const credentialSelectionDrainActiveRef = useRef(false);
   const initialCredentialLoadPendingRef = useRef(true);
+  const intakeDraftActiveRef = useRef(false);
   const workspaceRef = useRef<WorkspaceRecord | null>(null);
   const workspaceRevisionRef = useRef(0);
   const workspaceMutationRef = useRef(0);
@@ -1059,6 +1100,9 @@ export default function Home() {
   const settingsTriggerRef = useRef<HTMLElement | null>(null);
 
   const canUseCredentials = useCallback(() => credentialHydratedRef.current, []);
+  const handleIntakeDraftActive = useCallback((active: boolean) => {
+    intakeDraftActiveRef.current = active;
+  }, []);
 
   const openSettings = useCallback(() => {
     if (!credentialHydratedRef.current) {
@@ -1079,16 +1123,23 @@ export default function Home() {
       return false;
     }
     const generation = ++credentialLoadGenerationRef.current;
+    // Keep the order the vault reloads (session entries, then remembered ones);
+    // otherwise the next background reconcile sees a "changed" list and aborts
+    // running work.
+    const ordered = [
+      ...next.filter((item) => item.secretPersistence !== 'remembered'),
+      ...next.filter((item) => item.secretPersistence === 'remembered'),
+    ];
     try {
-      const usable = next.filter((item) => Boolean(item.endpoint));
+      const usable = ordered.filter((item) => Boolean(item.endpoint));
       const preferred = requestedSelection ?? selectedCredentialRef.current;
       const nextSelection = usable.some((item) => item.id === preferred) ? preferred : usable[0]?.id || '';
-      const version = await saveCredentialVault(next, nextSelection, vaultRevisionRef.current);
+      const version = await saveCredentialVault(ordered, nextSelection, vaultRevisionRef.current);
       if (!shouldApplyCredentialSnapshot(generation, credentialLoadGenerationRef.current, version.revision, vaultRevisionRef.current)) return false;
       vaultRevisionRef.current = version.revision;
-      credentialsRef.current = next;
+      credentialsRef.current = ordered;
       selectedCredentialRef.current = nextSelection;
-      setCredentials(next);
+      setCredentials(ordered);
       setSelectedCredential(nextSelection);
       setCredentialEpoch((current) => current + 1);
       setLoadError('');
@@ -1264,6 +1315,11 @@ export default function Home() {
             await resetCorruptWorkspace();
             restored = await loadWorkspace();
             recovered = true;
+          }
+          if (restored.record && !workspaceRef.current && !pendingWorkspaceWriteRef.current
+            && !workspaceConflictRecoveryRef.current && intakeDraftActiveRef.current) {
+            setLoadError(DEFERRED_REMOTE_WORKSPACE_MESSAGE);
+            return;
           }
           workspaceRevisionRef.current = restored.revision;
           workspaceHydratedRef.current = true;
@@ -1609,6 +1665,10 @@ export default function Home() {
       const mutation = workspaceMutationRef.current;
       void loadWorkspace().then((restored) => {
         if (!active || restored.revision < revision || workspaceMutationRef.current !== mutation || workspaceDrainActiveRef.current || pendingWorkspaceWriteRef.current) return;
+        if (restored.record && !workspaceRef.current && intakeDraftActiveRef.current) {
+          setLoadError(DEFERRED_REMOTE_WORKSPACE_MESSAGE);
+          return;
+        }
         workspaceRevisionRef.current = restored.revision;
         workspaceHydratedRef.current = true;
         workspaceMutationRef.current += 1;
@@ -1647,6 +1707,10 @@ export default function Home() {
           || workspaceMutationRef.current !== mutation
           || workspaceDrainActiveRef.current
           || pendingWorkspaceWriteRef.current) return;
+        if (restored.record && !workspaceRef.current && intakeDraftActiveRef.current) {
+          setLoadError(DEFERRED_REMOTE_WORKSPACE_MESSAGE);
+          return;
+        }
         workspaceRevisionRef.current = restored.revision;
         workspaceHydratedRef.current = true;
         workspaceMutationRef.current += 1;
@@ -1725,18 +1789,19 @@ export default function Home() {
     </div>
   ) : null;
 
-  if (workspace) {
-    return <>{loadError && <div className="global-alert" role="status">{loadError}</div>}{workspaceConflictNotice}<ReportWorkspace workspace={workspace} credential={credentials.find((item) => item.id === workspace.credentialId && Boolean(item.endpoint))} credentialReady={credentialHydrated} canUseCredentials={canUseCredentials} credentialEpoch={credentialEpoch} onWorkspaceChange={handleWorkspaceChange} onNew={startNewAnalysis} onSettings={openSettings} />{settings}</>;
-  }
-
-  return (
+  // The settings dialog keeps one fixed slot in both layouts, so a report
+  // appearing or closing while it is open does not remount it and wipe the form.
+  const body = workspace
+    ? <>{loadError && <div className="global-alert" role="status">{loadError}</div>}{workspaceConflictNotice}<ReportWorkspace workspace={workspace} credentials={usableCredentials} defaultCredentialId={selectedCredential} credentialReady={credentialHydrated} canUseCredentials={canUseCredentials} credentialEpoch={credentialEpoch} onWorkspaceChange={handleWorkspaceChange} onNew={startNewAnalysis} onSettings={openSettings} /></>
+    : (
     <main className="app-shell">
       <Topbar onSettings={openSettings} />
       {loadError && <div className="global-alert" role="status">{loadError}</div>}
       {workspaceConflictNotice}
-      <Intake credentials={usableCredentials} credentialReady={credentialHydrated} canUseCredentials={canUseCredentials} selectedCredential={selectedCredential} credentialEpoch={credentialEpoch} onSelectCredential={selectCredential} onOpenSettings={openSettings} onReport={handleReport} />
+      <Intake credentials={usableCredentials} credentialReady={credentialHydrated} canUseCredentials={canUseCredentials} selectedCredential={selectedCredential} credentialEpoch={credentialEpoch} onSelectCredential={selectCredential} onOpenSettings={openSettings} onReport={handleReport} onDraftActiveChange={handleIntakeDraftActive} />
       <footer className="footer-line">报告包括：逐图说明、数据与方法、复现步骤、代码框架、Prompt 和核查项。</footer>
-      {settings}
     </main>
-  );
+    );
+
+  return <>{body}{settings}</>;
 }

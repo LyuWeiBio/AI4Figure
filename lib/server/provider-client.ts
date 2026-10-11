@@ -102,16 +102,47 @@ const ANTHROPIC_UNSUPPORTED_SCHEMA_KEYS = new Set([
   'minLength', 'maxLength', 'pattern', 'format', 'minItems', 'maxItems', 'uniqueItems',
 ]);
 
+// Anthropic rejects these keywords, but the reply is still validated against
+// them. Restating each removed limit in the node's description keeps the model
+// informed (as Anthropic's own SDK does) instead of failing a paid generation.
+const ANTHROPIC_CONSTRAINT_HINTS: Record<string, (value: unknown) => string> = {
+  minimum: (value) => `数值不小于 ${value}`,
+  maximum: (value) => `数值不大于 ${value}`,
+  exclusiveMinimum: (value) => `数值大于 ${value}`,
+  exclusiveMaximum: (value) => `数值小于 ${value}`,
+  multipleOf: (value) => `数值为 ${value} 的整数倍`,
+  minLength: (value) => (value === 1 ? '不得为空' : `至少 ${value} 个字符`),
+  maxLength: (value) => `最多 ${value} 个字符`,
+  pattern: (value) => `须匹配正则 ${value}`,
+  format: (value) => `格式为 ${value}`,
+  minItems: (value) => `至少 ${value} 项`,
+  maxItems: (value) => `最多 ${value} 项`,
+  uniqueItems: (value) => (value ? '各项不得重复' : ''),
+};
+
 export function schemaForProvider(provider: ProviderId, schema: Record<string, unknown>): Record<string, unknown> {
   if (provider !== 'anthropic') return schema;
   const visit = (value: unknown): unknown => {
     if (Array.isArray(value)) return value.map(visit);
     if (!value || typeof value !== 'object') return value;
-    return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>)
-        .filter(([key]) => !ANTHROPIC_UNSUPPORTED_SCHEMA_KEYS.has(key))
-        .map(([key, entry]) => [key, visit(entry)]),
-    );
+    const hints: string[] = [];
+    const output: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (ANTHROPIC_UNSUPPORTED_SCHEMA_KEYS.has(key)) {
+        const hint = ANTHROPIC_CONSTRAINT_HINTS[key]?.(entry);
+        if (hint) hints.push(hint);
+      } else if (key === 'properties' && entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        // Property names are data, not keywords: never strip a field that
+        // happens to be called "format" or "pattern".
+        output[key] = Object.fromEntries(Object.entries(entry as Record<string, unknown>).map(([name, child]) => [name, visit(child)]));
+      } else {
+        output[key] = visit(entry);
+      }
+    }
+    if (hints.length) {
+      output.description = [typeof output.description === 'string' ? output.description : '', hints.join('；')].filter(Boolean).join('；');
+    }
+    return output;
   };
   return visit(schema) as Record<string, unknown>;
 }
@@ -223,6 +254,17 @@ export function buildProviderRequest(
   };
 }
 
+// Only the decoder may report invalid UTF-8. A body stream that errors mid-read
+// (undici raises TypeError('terminated') on a dropped connection) is a network
+// failure and must stay retryable.
+function decodeUtf8(decoder: TextDecoder, chunk?: Uint8Array) {
+  try {
+    return chunk ? decoder.decode(chunk, { stream: true }) : decoder.decode();
+  } catch {
+    throw new ProviderRequestError('模型提供商返回了无效的 UTF-8 响应。', 502, 'PROVIDER_INVALID_RESPONSE', false);
+  }
+}
+
 async function readBoundedText(response: Response, maxBytes: number, signal: AbortSignal) {
   if (!response.body) return { text: '', bytes: 0 };
   const reader = response.body.getReader();
@@ -245,10 +287,10 @@ async function readBoundedText(response: Response, maxBytes: number, signal: Abo
         await reader.cancel();
         throw new ProviderRequestError('模型提供商返回的数据超过安全上限。', 502, 'PROVIDER_RESPONSE_TOO_LARGE');
       }
-      text += decoder.decode(value, { stream: true });
+      text += decodeUtf8(decoder, value);
     }
     if (signal.aborted) throw signal.reason;
-    text += decoder.decode();
+    text += decodeUtf8(decoder);
     return { text, bytes };
   } catch (error) {
     if (!completed) await reader.cancel(error).catch(() => undefined);
@@ -395,7 +437,6 @@ export async function callProvider<T>(
       context.throwIfAborted();
       if (child.timedOut()) throw new ProviderRequestError('模型在本阶段时限内未完成。', 504, 'PROVIDER_TIMEOUT');
       if (error instanceof ProviderRequestError) throw error;
-      if (error instanceof TypeError) throw new ProviderRequestError('模型提供商返回了无效的 UTF-8 响应。', 502, 'PROVIDER_INVALID_RESPONSE', false);
       throw new ProviderRequestError('读取模型响应时连接中断。', 502, 'PROVIDER_NETWORK_ERROR');
     }
     if (!body.text.trim()) throw new ProviderRequestError('模型返回了空响应。', 502, 'PROVIDER_EMPTY_RESPONSE');

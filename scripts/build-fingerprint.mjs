@@ -21,18 +21,33 @@ const sourceInputs = [
   'scripts',
 ];
 
+// OS and editor droppings are never build inputs; hashing them made merely
+// opening a file in Vim or a folder in Finder invalidate a fresh build.
+const JUNK_FILE_PATTERNS = [/^\.DS_Store$/, /^\._/, /^Thumbs\.db$/i, /^desktop\.ini$/i, /\.sw[a-p]$/, /~$/, /^#.*#$/, /^\.#/];
+
+function isJunkFile(name) {
+  return JUNK_FILE_PATTERNS.some((pattern) => pattern.test(name));
+}
+
+// Code-unit order: localeCompare follows LANG/LC_ALL, so a build made under one
+// locale used to be rejected by a server started under another.
+function byCodeUnit(left, right) {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
 function collect(path, excluded = new Set()) {
   if (!existsSync(path) || excluded.has(path)) return [];
   if (!statSync(path).isDirectory()) return [path];
   return readdirSync(path, { withFileTypes: true })
-    .sort((left, right) => left.name.localeCompare(right.name))
+    .filter((entry) => entry.isDirectory() || !isJunkFile(entry.name))
+    .sort((left, right) => byCodeUnit(left.name, right.name))
     .flatMap((entry) => collect(join(path, entry.name), excluded));
 }
 
 function fingerprintPaths(paths, excluded = new Set()) {
   const hash = createHash('sha256');
   const files = paths.flatMap((path) => collect(path, excluded))
-    .sort((left, right) => relative(projectRoot, left).localeCompare(relative(projectRoot, right)));
+    .sort((left, right) => byCodeUnit(relative(projectRoot, left), relative(projectRoot, right)));
   for (const file of files) {
     hash.update(relative(projectRoot, file));
     hash.update('\0');
