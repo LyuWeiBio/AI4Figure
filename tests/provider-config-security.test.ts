@@ -26,6 +26,14 @@ describe('provider endpoint normalization', () => {
     expect(() => resolveProviderEndpoint('openai', value)).toThrow();
   });
 
+  it('drops an empty trailing ? or # so the saved endpoint matches the server echo', () => {
+    expect(resolveProviderEndpoint('openai', 'https://api.openai.com/v1/responses#')).toBe('https://api.openai.com/v1/responses');
+    expect(resolveProviderEndpoint('anthropic', 'https://api.anthropic.com/v1/messages?')).toBe('https://api.anthropic.com/v1/messages');
+    expect(resolveProviderEndpoint('openai', 'https://api.openai.com/v1?')).toBe('https://api.openai.com/v1/responses');
+    expect(resolveProviderEndpoint('compatible', 'https://gateway.example.com/v1#')).toBe('https://gateway.example.com/v1/chat/completions');
+    expect(() => resolveProviderEndpoint('openai', 'https://api.openai.com/v1?debug=1')).toThrow(/查询参数/);
+  });
+
   it('rejects a mismatched provider endpoint suffix', () => {
     expect(() => resolveProviderEndpoint('anthropic', 'https://api.anthropic.com/v1/responses')).toThrow(/messages/);
   });

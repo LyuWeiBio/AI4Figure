@@ -15,6 +15,7 @@ import {
   MemoryRateLimiter,
   RequestAbortedError,
 } from '@/lib/server/request-runtime';
+import { FIGURE_REPORT_JSON_SCHEMA } from '@/lib/server/report-schemas';
 import { tinyPngBase64 } from './fixtures';
 
 const originalCompatibleHosts = process.env.ALLOWED_COMPATIBLE_HOSTS;
@@ -112,6 +113,23 @@ describe('request runtime', () => {
     release?.();
     release?.();
     expect(gate.tryAcquire()).not.toBeNull();
+  });
+});
+
+describe('client disconnect propagation', () => {
+  it('aborts the request context when the production server reports a closed connection', () => {
+    const key = Symbol.for('ai4figure.clientAbortSignal');
+    const transport = new AbortController();
+    (globalThis as Record<symbol, unknown>)[key] = () => transport.signal;
+    try {
+      const context = createRequestContext(new Request('http://local.test'), 5_000);
+      expect(context.signal.aborted).toBe(false);
+      transport.abort();
+      expect(context.signal.reason).toMatchObject({ kind: 'client' });
+      context.dispose();
+    } finally {
+      delete (globalThis as Record<symbol, unknown>)[key];
+    }
   });
 });
 
@@ -254,6 +272,21 @@ describe('provider adapter', () => {
     expect(JSON.stringify(body.output_config.format.schema)).not.toMatch(/minimum|maximum|minLength|maxLength/);
   });
 
+  it('restates the limits it strips for Anthropic so valid output is not rejected later', () => {
+    const wire = schemaForProvider('anthropic', FIGURE_REPORT_JSON_SCHEMA) as {
+      properties: {
+        panels: { description?: string };
+        reproduction: { properties: { recommended_prompt: { properties: { prompt: { description?: string } } } } };
+      };
+    };
+    expect(JSON.stringify(wire)).not.toMatch(/"(?:minItems|maxItems|minLength|maxLength|minimum|maximum)"/);
+    expect(wire.properties.panels.description).toContain('最多 12 项');
+    expect(wire.properties.reproduction.properties.recommended_prompt.properties.prompt.description).toContain('至少 120 个字符');
+    const named = schemaForProvider('anthropic', { type: 'object', properties: { format: { type: 'string' }, pattern: { type: 'string', maxLength: 5 } } }) as { properties: Record<string, { description?: string }> };
+    expect(Object.keys(named.properties)).toEqual(['format', 'pattern']);
+    expect(named.properties.pattern.description).toBe('最多 5 个字符');
+  });
+
   it('classifies a stalled response body as a provider timeout', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(new ReadableStream({ start() {} }), { status: 200 })));
     const context = createRequestContext(new Request('http://local.test'), 5_000);
@@ -271,6 +304,26 @@ describe('provider adapter', () => {
     const context = createRequestContext(new Request('http://local.test'), 5_000);
     await expect(callProvider(credential(), task, context, 4_000)).rejects.toMatchObject({ code: 'PROVIDER_INVALID_RESPONSE' });
     expect(cancelled).toBe(true);
+    context.dispose();
+  });
+
+  it('reports a body that drops mid-read as a retryable network error, not invalid UTF-8', async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"status":"comp'));
+        controller.error(new TypeError('terminated'));
+      },
+    });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(stream, { status: 200 })));
+    const context = createRequestContext(new Request('http://local.test'), 5_000);
+    await expect(callProvider(credential(), task, context, 4_000)).rejects.toMatchObject({ code: 'PROVIDER_NETWORK_ERROR', retryable: true });
+    context.dispose();
+  });
+
+  it('classifies a truncated multi-byte sequence at end of body as invalid UTF-8', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(Uint8Array.of(0x7b, 0xe4, 0xb8), { status: 200 })));
+    const context = createRequestContext(new Request('http://local.test'), 5_000);
+    await expect(callProvider(credential(), task, context, 4_000)).rejects.toMatchObject({ code: 'PROVIDER_INVALID_RESPONSE', retryable: false });
     context.dispose();
   });
 

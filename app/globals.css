@@ -2448,6 +2448,21 @@ body:has(.settings-dialog[open]) {
   gap: 7px;
 }
 
+.compare-model-picker {
+  display: grid;
+  gap: 6px;
+  margin-top: 16px;
+}
+
+.compare-model-picker > span {
+  color: var(--muted);
+  font-size: var(--text-meta);
+}
+
+.compare-model-note {
+  margin: 10px 0 0;
+}
+
 .compare-actions .cancel-analysis {
   margin-top: 0;
 }

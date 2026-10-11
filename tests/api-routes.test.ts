@@ -237,6 +237,23 @@ describe('analysis route orchestration', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('names every model and its own failure when all models in a review fail', async () => {
+    vi.stubGlobal('fetch', vi.fn((_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      return Promise.resolve(new Response('{}', { status: body.model === 'revoked-model' ? 401 : 402 }));
+    }));
+    const response = await analyze(jsonRequest('/api/analyze', {
+      credentials: [requestCredential('broke-model'), requestCredential('revoked-model')],
+      image: `data:image/png;base64,${tinyPngBase64}`,
+    }));
+    const events = (await response.text()).trim().split('\n').map((line) => JSON.parse(line) as AnalysisStreamEvent);
+    const error = events.find((event) => event.type === 'error');
+    expect(error).toMatchObject({ type: 'error', code: 'PROVIDER_HTTP_ERROR', retryable: false });
+    const message = (error as { message: string }).message;
+    expect(message).toContain('broke-model 未完成：提供商账户余额或计费状态异常。');
+    expect(message).toContain('revoked-model 未完成：API Key 无效、已撤销或没有访问该模型的权限。');
+  });
+
   it('keeps a successful model result when another model fails quickly', async () => {
     const fetchMock = vi.fn((_url: string | URL | Request, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body));

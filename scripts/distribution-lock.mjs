@@ -8,6 +8,10 @@ const LEASE_MAGIC = 'AI4FIGURE_DISTRIBUTION_LEASE_V2';
 const PORT_BASE = 32_000;
 const PORT_COUNT = 8_000;
 const PROBE_TIMEOUT_MS = 500;
+// The holder answers from its event loop, which a build or a large upload can
+// block for a while; a silent connection is retried before anything is blamed.
+const CLIENT_PROBE_TIMEOUT_MS = 1_000;
+const UNRESPONSIVE_RETRIES = 3;
 const MAX_PROBE_BYTES = 8 * 1_024;
 
 export class DistributionLockError extends Error {
@@ -93,8 +97,10 @@ function listen(server, port) {
 function probe(port) {
   return new Promise((resolveProbe) => {
     let settled = false;
+    let connected = false;
     let body = '';
     const socket = createConnection({ host: '127.0.0.1', port });
+    socket.once('connect', () => { connected = true; });
     const finish = (result) => {
       if (settled) return;
       settled = true;
@@ -102,7 +108,7 @@ function probe(port) {
       resolveProbe(result);
     };
     socket.setEncoding('utf8');
-    socket.setTimeout(PROBE_TIMEOUT_MS);
+    socket.setTimeout(CLIENT_PROBE_TIMEOUT_MS);
     socket.on('data', (chunk) => {
       body += chunk;
       if (body.length > MAX_PROBE_BYTES) finish({ state: 'occupied' });
@@ -119,7 +125,9 @@ function probe(port) {
       }
       finish({ state: 'occupied' });
     });
-    socket.once('timeout', () => finish({ state: 'occupied' }));
+    // A listener that accepted but sent nothing may be this project's own busy
+    // build or server, or a foreign program waiting for the client to speak.
+    socket.once('timeout', () => finish({ state: connected && !body ? 'unresponsive' : 'occupied' }));
     socket.once('error', (error) => {
       if (error?.code === 'ECONNREFUSED') finish({ state: 'vacated' });
       else finish({ state: 'occupied' });
@@ -127,13 +135,32 @@ function probe(port) {
   });
 }
 
-function diagnosticToken(path) {
+function diagnosticOwner(path) {
   try {
     const value = JSON.parse(readFileSync(path, 'utf8'));
-    return typeof value?.token === 'string' ? value.token : null;
+    return value && typeof value === 'object' ? value : null;
   } catch {
     return null;
   }
+}
+
+function diagnosticToken(path) {
+  const owner = diagnosticOwner(path);
+  return typeof owner?.token === 'string' ? owner.token : null;
+}
+
+function processAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+function ownerAction(kind) {
+  return kind === 'server' ? '生产服务正在运行' : kind === 'build' ? '另一个生产构建正在运行' : '分发目录正被另一个进程使用';
 }
 
 export async function acquireDistributionLock(projectRoot, kind) {
@@ -178,17 +205,28 @@ export async function acquireDistributionLock(projectRoot, kind) {
       await listen(server, port);
     } catch (error) {
       if (error?.code !== 'EADDRINUSE') throw error;
-      const current = await probe(port);
+      let current = await probe(port);
+      for (let retry = 0; current.state === 'unresponsive' && retry < UNRESPONSIVE_RETRIES; retry += 1) {
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, 250 * (retry + 1)));
+        current = await probe(port);
+      }
       if (current.state === 'vacated') continue;
       if (current.state === 'lease' && current.projectId === projectId) {
-        const action = current.owner?.kind === 'server'
-          ? '生产服务正在运行'
-          : current.owner?.kind === 'build'
-            ? '另一个生产构建正在运行'
-            : '分发目录正被另一个进程使用';
         throw new DistributionLockError(
-          `${action}，已拒绝修改或读取同一份 dist。租约端口：127.0.0.1:${port}。请先结束对应进程后重试。`,
+          `${ownerAction(current.owner?.kind)}，已拒绝修改或读取同一份 dist。租约端口：127.0.0.1:${port}。请先结束对应进程后重试。`,
           current.owner,
+        );
+      }
+      if (current.state === 'unresponsive') {
+        const recorded = diagnosticOwner(lockPath);
+        if (recorded?.port === port && processAlive(recorded.pid)) {
+          throw new DistributionLockError(
+            `${ownerAction(recorded.kind)}（进程 ${recorded.pid}），但暂时没有响应租约检查，可能正忙。租约端口：127.0.0.1:${port}。请稍后重试，或先结束该进程。`,
+            recorded,
+          );
+        }
+        throw new DistributionLockError(
+          `本机端口 127.0.0.1:${port} 已被占用且没有响应租约检查：可能是本项目正忙的构建或服务，也可能是其他程序。请稍后重试，或检查并结束占用该端口的进程。`,
         );
       }
       throw new DistributionLockError(

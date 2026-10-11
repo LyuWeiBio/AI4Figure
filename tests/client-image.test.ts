@@ -113,4 +113,16 @@ describe('client image preparation', () => {
     expect(createElement).not.toHaveBeenCalled();
     expect(close).toHaveBeenCalledOnce();
   });
+
+  it('explains an undecodable small image in Chinese instead of showing the browser error', async () => {
+    vi.stubGlobal('createImageBitmap', vi.fn().mockRejectedValue(new DOMException('The source image could not be decoded.', 'InvalidStateError')));
+    vi.stubGlobal('document', { createElement: vi.fn() });
+    await expect(prepareFigure(rotatedJpegFile())).rejects.toThrow('浏览器无法解码这张图片（文件可能已损坏或不完整），请重新导出为 PNG 或 JPG。');
+  });
+
+  it('tells the user to re-select a file that changed after it was picked', async () => {
+    const file = rotatedJpegFile();
+    vi.spyOn(file, 'slice').mockReturnValue({ arrayBuffer: () => Promise.reject(new DOMException('changed', 'NotReadableError')) } as unknown as Blob);
+    await expect(inspectFigure(file)).rejects.toThrow('文件在选择后已被修改或移动，请重新选择图片。');
+  });
 });

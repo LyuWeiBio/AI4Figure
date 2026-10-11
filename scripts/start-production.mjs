@@ -1,4 +1,5 @@
 import { monitorParentLifecycle } from './parent-lifecycle.mjs';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -50,6 +51,13 @@ function startOptions() {
   return { port, host: requestedHost === 'localhost' ? '127.0.0.1' : requestedHost };
 }
 
+// vinext builds each route's Request without a signal, so request.signal never
+// aborts in production. Expose a per-request signal that fires when the client
+// connection closes before the response finished; lib/server/request-runtime.ts
+// reads it through this well-known global.
+const clientAbortStorage = new AsyncLocalStorage();
+globalThis[Symbol.for('ai4figure.clientAbortSignal')] = () => clientAbortStorage.getStore();
+
 function installMethodGuard(server) {
   const listeners = server.listeners('request');
   server.removeAllListeners('request');
@@ -60,7 +68,13 @@ function installMethodGuard(server) {
       response.end('Method Not Allowed');
       return;
     }
-    for (const listener of listeners) listener.call(server, request, response);
+    const clientAbort = new AbortController();
+    response.once('close', () => {
+      if (!response.writableFinished) clientAbort.abort();
+    });
+    clientAbortStorage.run(clientAbort.signal, () => {
+      for (const listener of listeners) listener.call(server, request, response);
+    });
   });
   server.on('connect', (_request, socket) => {
     const lines = Object.entries(METHOD_REJECTION_HEADERS).map(([key, value]) => `${key}: ${value}`).join('\r\n');

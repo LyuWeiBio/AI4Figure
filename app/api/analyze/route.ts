@@ -39,7 +39,8 @@ const SYSTEM_PROMPT = `你是一名兼具生物信息学、统计学、科研可
 5. 给出推荐值、合理范围与对图形的影响，不要伪造唯一原始参数。
 6. 复现代码必须是可继续填写真实字段的框架，不得假装已拥有原始数据。
 7. recommended_prompt 必须结合本图生成，包含角色、目标、输入占位符、数据与统计约束、逐面板工作流、交付物和视觉验收标准；不得包含 API Key 或要求伪造数据。
-8. 严格按照响应 Schema 输出一个 JSON 对象，不要 Markdown 围栏或额外文字。`;
+8. 严格按照响应 Schema 输出一个 JSON 对象，不要 Markdown 围栏或额外文字，并遵守其中的数量与长度限制。
+9. panels 最多 12 项：面板超过 12 个时合并相邻子面板（如 D–F），panels_detected 仍填写实际面板数。`;
 
 const COMPARISON_PROMPT = `你是一名生命科学期刊 Figure 视觉验收专家。第一张图是参考 Figure，第二张图是用户复现草稿。
 逐项比较布局几何、面板比例、数据编码、颜色、坐标轴、字体、图例、统计标注、信息密度和导出质量。
@@ -122,7 +123,26 @@ function synthesisPayload(successes: Array<{ credential: ProviderCredential; rep
   return JSON.stringify(candidates).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
 }
 
-function errorProblem(error: unknown, requestId: string, phase: string) {
+const MAX_EVENT_MESSAGE_CHARS = 4_000;
+
+function boundEventMessage(message: string) {
+  return message.length <= MAX_EVENT_MESSAGE_CHARS ? message : `${message.slice(0, MAX_EVENT_MESSAGE_CHARS - 1)}…`;
+}
+
+// Carries the error that decides code/retryable for a multi-model run in which
+// nothing succeeded, plus a message naming every model and its own failure.
+class AllModelsFailedError extends Error {
+  constructor(readonly primary: unknown, message: string) {
+    super(boundEventMessage(message));
+  }
+}
+
+function errorProblem(error: unknown, requestId: string, phase: string): ReturnType<typeof problemFor> {
+  if (error instanceof AllModelsFailedError) return { ...problemFor(error.primary, requestId, phase), message: error.message };
+  return problemFor(error, requestId, phase);
+}
+
+function problemFor(error: unknown, requestId: string, phase: string) {
   if (error instanceof RequestAbortedError) {
     return {
       code: error.kind === 'deadline' ? 'TOTAL_DEADLINE_EXCEEDED' : 'REQUEST_CANCELLED',
@@ -291,14 +311,17 @@ export async function POST(request: Request) {
       // experienced. Do not let an earlier deterministic provider failure
       // (for example one fast 401) hide the fact that the remaining calls
       // consumed the entire request budget before settling.
-      if (!successes.length) {
-        throw failureForNoSuccessfulAnalysis(failures.map((failure) => failure.reason), abortReason);
-      }
       const warnings = failures.map((failure, index) => {
         const failedCredential = parsed.credentials[settled.findIndex((entry) => entry === failure)];
         const reason = failure.reason instanceof Error ? failure.reason.message : '未知错误';
         return `${failedCredential?.label || `模型 ${index + 1}`} 未完成：${reason}`;
       });
+      if (!successes.length) {
+        const primary = failureForNoSuccessfulAnalysis(failures.map((failure) => failure.reason), abortReason);
+        if (parsed.credentials.length < 2) throw primary;
+        const lead = primary instanceof RequestAbortedError ? [primary.message] : [];
+        throw new AllModelsFailedError(primary, [...lead, ...warnings].join('；'));
+      }
       if (abortReason instanceof RequestAbortedError && abortReason.kind === 'deadline') {
         warnings.push('请求已到达总截止时间；已停止未完成调用并保留截止前完成的模型结果。');
       }

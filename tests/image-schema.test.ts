@@ -119,6 +119,16 @@ describe('image input validation', () => {
     }
   });
 
+  it('keeps decoding valid images after thousands of corrupt payloads', () => {
+    // A trapped Photon decode leaks its instance's stack and heap; with one
+    // shared instance about 4,350 failures broke every later decode.
+    const corrupt = `data:image/png;base64,${corruptButCompletePng().toString('base64')}`;
+    for (let attempt = 0; attempt < 4_500; attempt += 1) {
+      expect(() => parseImageDataUrl(corrupt)).toThrow(/压缩数据损坏/);
+    }
+    expect(parseImageDataUrl(png)).toMatchObject({ width: 48, height: 48 });
+  }, 30_000);
+
   it('rejects unsupported lossless WebP bitstream versions', () => {
     expect(() => parseImageDataUrl(losslessWebpDataUrl(320, 240, 1))).toThrow(/无法读取图片尺寸/);
   });
@@ -221,6 +231,13 @@ describe('credential bounds', () => {
     contextTokens: 128_000,
     maxOutputTokens: 8_000,
   };
+
+  it('rejects API keys that cannot travel in an HTTP header with a key-specific message', () => {
+    for (const apiKey of ['sk-test-12345678\u200b', '“sk-test-12345678”', 'sk-proj-abcd…wxyz', 'sk-test 12345678', 'sk-test-1234\n5678', 'ｓｋ-test-12345678']) {
+      expect(() => parseCredential({ ...base, apiKey })).toThrow(/API Key 含有/);
+    }
+    expect(parseCredential({ ...base, apiKey: '  sk-test-12345678  ' }).apiKey).toBe('sk-test-12345678');
+  });
 
   it('keeps a safety margin between input and output budgets', () => {
     expect(() => parseCredential({ ...base, contextTokens: 12_000 })).toThrow(/32,768/);

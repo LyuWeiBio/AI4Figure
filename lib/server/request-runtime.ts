@@ -24,6 +24,15 @@ export type RequestContext = {
   dispose(): void;
 };
 
+// scripts/start-production.mjs publishes a per-request "client disconnected"
+// signal here, because the production server's Request objects carry an inert
+// request.signal. Absent in dev and tests, where request.signal is used alone.
+function transportAbortSignal(): AbortSignal | undefined {
+  const getter = (globalThis as Record<symbol, unknown>)[Symbol.for('ai4figure.clientAbortSignal')];
+  const signal = typeof getter === 'function' ? getter() : undefined;
+  return signal && typeof (signal as AbortSignal).addEventListener === 'function' ? signal as AbortSignal : undefined;
+}
+
 export function createRequestContext(request: Request, totalMs: number): RequestContext {
   const controller = new AbortController();
   const startedAt = Date.now();
@@ -36,8 +45,11 @@ export function createRequestContext(request: Request, totalMs: number): Request
     controller.abort(new RequestAbortedError(kind));
   };
   const onClientAbort = () => abort('client');
-  request.signal.addEventListener('abort', onClientAbort, { once: true });
-  if (request.signal.aborted) onClientAbort();
+  const clientSignals = [request.signal, transportAbortSignal()].filter((signal): signal is AbortSignal => Boolean(signal));
+  for (const signal of clientSignals) {
+    signal.addEventListener('abort', onClientAbort, { once: true });
+    if (signal.aborted) onClientAbort();
+  }
   const deadline = setTimeout(() => abort('deadline'), totalMs);
 
   return {
@@ -52,7 +64,7 @@ export function createRequestContext(request: Request, totalMs: number): Request
     abort,
     dispose() {
       clearTimeout(deadline);
-      request.signal.removeEventListener('abort', onClientAbort);
+      for (const signal of clientSignals) signal.removeEventListener('abort', onClientAbort);
     },
   };
 }

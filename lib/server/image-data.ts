@@ -1,4 +1,4 @@
-import { PhotonImage } from '@cf-wasm/photon';
+import { photonWasmModule } from '@cf-wasm/photon';
 
 export type SupportedImageMime = 'image/png' | 'image/jpeg' | 'image/webp';
 
@@ -192,18 +192,61 @@ function imageDimensions(mimeType: SupportedImageMime, bytes: Uint8Array) {
   return webpDimensions(bytes);
 }
 
+type PhotonDecoderExports = {
+  memory: WebAssembly.Memory;
+  __wbindgen_externrefs: WebAssembly.Table;
+  __wbindgen_start(): void;
+  __wbindgen_malloc(size: number, align: number): number;
+  photonimage_new_from_byteslice(pointer: number, length: number): number;
+  photonimage_get_width(image: number): number;
+  photonimage_get_height(image: number): number;
+};
+
+// Photon's decoder panics on corrupt payloads, and a WASM trap never unwinds:
+// the input buffer, decoder allocations and shadow stack of that instance leak
+// for good. In the package's single shared instance a few thousand malformed
+// uploads would exhaust it and break every later decode, valid images
+// included. Each decode therefore gets a throwaway instance of the precompiled
+// module (well under a millisecond), so a trap can only ever fail that upload.
+function decodeInIsolatedPhoton(bytes: Uint8Array) {
+  const instance: { exports?: PhotonDecoderExports } = {};
+  const imports: Record<string, Record<string, (...args: unknown[]) => unknown>> = {};
+  for (const entry of WebAssembly.Module.imports(photonWasmModule)) {
+    // Byte decoding never touches the DOM, canvas or console bindings; if it
+    // ever did, failing the decode is the safe outcome.
+    (imports[entry.module] ??= {})[entry.name] = () => {
+      throw new Error(`Photon import ${entry.name} is unavailable during validation.`);
+    };
+  }
+  for (const bindings of Object.values(imports)) {
+    if (!('__wbindgen_init_externref_table' in bindings)) continue;
+    bindings.__wbindgen_init_externref_table = () => {
+      const table = instance.exports!.__wbindgen_externrefs;
+      const offset = table.grow(4);
+      table.set(0, undefined);
+      table.set(offset, undefined);
+      table.set(offset + 1, null);
+      table.set(offset + 2, true);
+      table.set(offset + 3, false);
+    };
+  }
+  const exports = new WebAssembly.Instance(photonWasmModule, imports as WebAssembly.Imports).exports as unknown as PhotonDecoderExports;
+  instance.exports = exports;
+  exports.__wbindgen_start();
+  const pointer = exports.__wbindgen_malloc(bytes.length, 1);
+  new Uint8Array(exports.memory.buffer, pointer, bytes.length).set(bytes);
+  const image = exports.photonimage_new_from_byteslice(pointer, bytes.length);
+  return { width: exports.photonimage_get_width(image) >>> 0, height: exports.photonimage_get_height(image) >>> 0 };
+}
+
 function decodedImageDimensions(bytes: Uint8Array) {
-  let image: PhotonImage | undefined;
   try {
-    // Header/container checks bound memory before the WASM codec runs. Creating
-    // a PhotonImage forces the compressed payload to decode, so a forged but
+    // Header/container checks bound memory before the WASM codec runs. Decoding
+    // forces the compressed payload through the codec, so a forged but
     // well-shaped IDAT, JPEG scan, or VP8 bitstream cannot reach a provider.
-    image = PhotonImage.new_from_byteslice(bytes);
-    return { width: image.get_width(), height: image.get_height() };
+    return decodeInIsolatedPhoton(bytes);
   } catch {
     return null;
-  } finally {
-    image?.free();
   }
 }
 

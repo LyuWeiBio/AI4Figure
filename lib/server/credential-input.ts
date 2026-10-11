@@ -1,3 +1,4 @@
+import { API_KEY_CHARACTER_MESSAGE, API_KEY_PATTERN } from '../credential-limits';
 import { resolveProviderEndpoint } from '../provider-config';
 import type { ProviderId, ReasoningEffort } from '../types';
 import type { ProviderCredential } from './provider-client';
@@ -30,6 +31,10 @@ export function parseCredential(value: unknown, index = 0): ProviderCredential {
   const apiKey = textValue(entry.apiKey);
   if (!model || !/^[A-Za-z0-9._:/@-]+$/.test(model)) throw new Error('模型 ID 格式无效。');
   if (apiKey.length < 8 || apiKey.length > 4_096) throw new Error('API Key 格式无效。');
+  // Keys travel in an HTTP header, which cannot carry anything but Latin-1;
+  // a pasted zero-width space or smart quote would otherwise surface as a
+  // misleading network error.
+  if (!API_KEY_PATTERN.test(apiKey)) throw new Error(API_KEY_CHARACTER_MESSAGE);
   const contextTokens = entry.contextTokens === undefined ? 128_000 : Number(entry.contextTokens);
   const maxOutputTokens = entry.maxOutputTokens === undefined ? 8_000 : Number(entry.maxOutputTokens);
   if (!Number.isInteger(contextTokens) || contextTokens < MIN_CONTEXT_TOKENS || contextTokens > 2_000_000) throw new Error(`上下文预算至少需要 ${MIN_CONTEXT_TOKENS.toLocaleString()} tokens。`);
