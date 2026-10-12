@@ -543,6 +543,11 @@ input::placeholder {
   font-size: var(--text-small);
 }
 
+.select-wrap select:focus-visible {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
 .select-wrap > span {
   position: absolute;
   top: 7px;

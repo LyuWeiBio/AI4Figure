@@ -219,7 +219,7 @@ export async function POST(request: Request) {
     context.dispose();
     if (bodyContext.timedOut()) return problemResponse({ code: 'REQUEST_BODY_TIMEOUT', message: '图片上传超时，请检查本机网络后重试。', requestId: context.id, retryable: true }, 408);
     if (error instanceof RequestBodyTooLargeError) return problemResponse({ code: 'REQUEST_TOO_LARGE', message: '请求过大，请压缩 Figure 后重试。', requestId: context.id }, 413);
-    if (error instanceof ImageInputError) return problemResponse({ code: error.code, message: error.message, requestId: context.id }, error.status);
+    if (error instanceof ImageInputError) return problemResponse({ code: error.code, message: error.message, requestId: context.id, retryable: error.retryable }, error.status);
     if (error instanceof RequestAbortedError) {
       const deadline = error.kind === 'deadline';
       return problemResponse({ code: deadline ? 'TOTAL_DEADLINE_EXCEEDED' : 'REQUEST_CANCELLED', message: error.message, requestId: context.id, retryable: deadline }, deadline ? 504 : 499);

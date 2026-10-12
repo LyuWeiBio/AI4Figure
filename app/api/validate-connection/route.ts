@@ -1,5 +1,5 @@
 import { parseCredential } from '@/lib/server/credential-input';
-import { parseImageDataUrl } from '@/lib/server/image-data';
+import { ImageInputError, parseImageDataUrl } from '@/lib/server/image-data';
 import { callProvider, ProviderRequestError } from '@/lib/server/provider-client';
 import { parseModelOutput, visionProbeSchema, VISION_PROBE_JSON_SCHEMA } from '@/lib/server/report-schemas';
 import { createVisionProbes } from '@/lib/server/vision-probe';
@@ -147,6 +147,7 @@ export async function POST(request: Request) {
     if (error instanceof RequestBodyTooLargeError) return problemResponse({ code: 'REQUEST_TOO_LARGE', message: '验证请求过大。', requestId: context.id }, 413);
     if (error instanceof RequestAbortedError) return problemResponse({ code: error.kind === 'deadline' ? 'TOTAL_DEADLINE_EXCEEDED' : 'REQUEST_CANCELLED', message: error.message, requestId: context.id, retryable: error.kind === 'deadline' }, error.kind === 'deadline' ? 504 : 499);
     if (error instanceof ProviderRequestError) return problemResponse({ code: error.code, message: error.message, requestId: context.id, phase: 'vision_probe', retryable: error.retryable }, error.status);
+    if (error instanceof ImageInputError) return problemResponse({ code: error.code, message: error.message, requestId: context.id, retryable: error.retryable }, error.status);
     if (error instanceof SyntaxError || error instanceof TypeError) return problemResponse({ code: 'JSON_INVALID', message: '验证请求的 JSON 或 UTF-8 编码无效。', requestId: context.id }, 400);
     return problemResponse({ code: 'VALIDATION_FAILED', message: error instanceof Error ? error.message : '连通性验证失败。', requestId: context.id }, 400);
   } finally {
