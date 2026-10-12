@@ -1009,6 +1009,12 @@ async function loadCredentialVaultInternal(operationGeneration: number): Promise
     ? sessionSelection
     : credentials.some((credential) => credential.id === effectiveVault.selectedId) ? effectiveVault.selectedId : credentials[0]?.id || '';
   assertOperationCurrent(operationGeneration);
+  // Pin the model this tab adopted. Otherwise a tab whose selector was never
+  // touched keeps following vault.selectedId, which another tab's save moves.
+  if (selectedId && selectedId !== sessionSelection) {
+    try { window.sessionStorage.setItem(SELECTION_KEY, selectedId); }
+    catch { /* the tab keeps following the vault default */ }
+  }
   return { credentials, selectedId, revision: effectiveVault.revision, notice: notices.join(' ') || undefined };
 }
 

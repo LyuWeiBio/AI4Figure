@@ -1,5 +1,5 @@
 import { deflateSync } from 'node:zlib';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { parseCredential } from '@/lib/server/credential-input';
 import { ImageInputError, parseImageDataUrl } from '@/lib/server/image-data';
 import { tinyPngBase64 } from './fixtures';
@@ -128,6 +128,44 @@ describe('image input validation', () => {
     }
     expect(parseImageDataUrl(png)).toMatchObject({ width: 48, height: 48 });
   }, 30_000);
+
+  it('reuses one decoder after clean decodes and replaces it after a failure', () => {
+    const corrupt = `data:image/png;base64,${corruptButCompletePng().toString('base64')}`;
+    expect(parseImageDataUrl(png)).toMatchObject({ width: 48, height: 48 });
+    const NativeInstance = WebAssembly.Instance;
+    const instantiate = vi.spyOn(WebAssembly, 'Instance').mockImplementation(function (...args: ConstructorParameters<typeof WebAssembly.Instance>) {
+      return Reflect.construct(NativeInstance, args);
+    });
+    try {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        expect(parseImageDataUrl(png)).toMatchObject({ width: 48, height: 48 });
+      }
+      expect(instantiate).not.toHaveBeenCalled();
+      expect(() => parseImageDataUrl(corrupt)).toThrow(/压缩数据损坏/);
+      expect(parseImageDataUrl(png)).toMatchObject({ width: 48, height: 48 });
+      expect(instantiate).toHaveBeenCalledTimes(1);
+    } finally {
+      instantiate.mockRestore();
+    }
+  });
+
+  it('reports a decoder that cannot be created as a retryable server error, not a corrupt image', () => {
+    expect(() => parseImageDataUrl(`data:image/png;base64,${corruptButCompletePng().toString('base64')}`)).toThrow(/压缩数据损坏/);
+    const instantiate = vi.spyOn(WebAssembly, 'Instance').mockImplementation(function () {
+      throw new RangeError('WebAssembly.Instance(): Out of memory: Cannot allocate Wasm memory for new instance');
+    });
+    let failure: unknown;
+    try {
+      parseImageDataUrl(png);
+    } catch (error) {
+      failure = error;
+    } finally {
+      instantiate.mockRestore();
+    }
+    expect(failure).toBeInstanceOf(ImageInputError);
+    expect(failure).toMatchObject({ status: 503, code: 'IMAGE_DECODER_UNAVAILABLE', retryable: true });
+    expect(parseImageDataUrl(png)).toMatchObject({ width: 48, height: 48 });
+  });
 
   it('rejects unsupported lossless WebP bitstream versions', () => {
     expect(() => parseImageDataUrl(losslessWebpDataUrl(320, 240, 1))).toThrow(/无法读取图片尺寸/);

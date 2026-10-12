@@ -1179,6 +1179,24 @@ describe('credential vault persistence', () => {
     expect(restoredA.revision).toBe(saved.revision);
   });
 
+  it('pins the model a tab adopted so another tab\'s save does not switch it', async () => {
+    const tabA = installStorage();
+    const first = credential('remembered', 'r1');
+    const second = credential('remembered', 'r2');
+    const saved = await saveCredentialVault([first, second], 'r1');
+
+    const tabB = new MemoryStorage();
+    vi.stubGlobal('window', { sessionStorage: tabB, localStorage: tabA.localStorage });
+    expect((await loadCredentialVault()).selectedId).toBe('r1');
+
+    vi.stubGlobal('window', { sessionStorage: tabA.sessionStorage, localStorage: tabA.localStorage });
+    const added = await saveCredentialVault([first, second, credential('remembered', 'r3')], 'r3', saved.revision);
+    expect(added.revision).toBeGreaterThan(saved.revision);
+
+    vi.stubGlobal('window', { sessionStorage: tabB, localStorage: tabA.localStorage });
+    expect((await loadCredentialVault()).selectedId).toBe('r1');
+  });
+
   it('keeps a remembered selection while v1 legacy credentials are still present', async () => {
     const { localStorage } = installStorage();
     localStorage.setItem('figure-review-model-vault-v1', JSON.stringify([credential('remembered', 'l1')]));

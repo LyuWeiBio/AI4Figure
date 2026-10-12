@@ -12,7 +12,7 @@ export type ValidatedImage = {
 };
 
 export class ImageInputError extends Error {
-  constructor(message: string, readonly status = 400, readonly code = 'IMAGE_INVALID') {
+  constructor(message: string, readonly status = 400, readonly code = 'IMAGE_INVALID', readonly retryable = false) {
     super(message);
   }
 }
@@ -200,15 +200,10 @@ type PhotonDecoderExports = {
   photonimage_new_from_byteslice(pointer: number, length: number): number;
   photonimage_get_width(image: number): number;
   photonimage_get_height(image: number): number;
+  __wbg_photonimage_free(image: number, flags: number): void;
 };
 
-// Photon's decoder panics on corrupt payloads, and a WASM trap never unwinds:
-// the input buffer, decoder allocations and shadow stack of that instance leak
-// for good. In the package's single shared instance a few thousand malformed
-// uploads would exhaust it and break every later decode, valid images
-// included. Each decode therefore gets a throwaway instance of the precompiled
-// module (well under a millisecond), so a trap can only ever fail that upload.
-function decodeInIsolatedPhoton(bytes: Uint8Array) {
+function createPhotonDecoder() {
   const instance: { exports?: PhotonDecoderExports } = {};
   const imports: Record<string, Record<string, (...args: unknown[]) => unknown>> = {};
   for (const entry of WebAssembly.Module.imports(photonWasmModule)) {
@@ -233,18 +228,42 @@ function decodeInIsolatedPhoton(bytes: Uint8Array) {
   const exports = new WebAssembly.Instance(photonWasmModule, imports as WebAssembly.Imports).exports as unknown as PhotonDecoderExports;
   instance.exports = exports;
   exports.__wbindgen_start();
-  const pointer = exports.__wbindgen_malloc(bytes.length, 1);
-  new Uint8Array(exports.memory.buffer, pointer, bytes.length).set(bytes);
-  const image = exports.photonimage_new_from_byteslice(pointer, bytes.length);
-  return { width: exports.photonimage_get_width(image) >>> 0, height: exports.photonimage_get_height(image) >>> 0 };
+  return exports;
 }
 
+// Photon's decoder panics on corrupt payloads, and a WASM trap never unwinds:
+// the input buffer, decoder allocations and shadow stack of that instance leak
+// for good. In the package's single shared instance a few thousand malformed
+// uploads would exhaust it and break every later decode, valid images
+// included. Decoding therefore uses a private instance of the precompiled
+// module that is kept only after a clean decode and dropped after any failure,
+// so a trap can only ever fail its own upload.
+let reusableDecoder: PhotonDecoderExports | null = null;
+
 function decodedImageDimensions(bytes: Uint8Array) {
+  let decoder = reusableDecoder;
+  reusableDecoder = null;
+  if (!decoder) {
+    try {
+      decoder = createPhotonDecoder();
+    } catch {
+      // Instantiation fails only for server-side reasons (for example an
+      // address-space limit), never because of the upload itself.
+      throw new ImageInputError('服务器暂时无法校验图片，请稍后重试。', 503, 'IMAGE_DECODER_UNAVAILABLE', true);
+    }
+  }
   try {
     // Header/container checks bound memory before the WASM codec runs. Decoding
     // forces the compressed payload through the codec, so a forged but
     // well-shaped IDAT, JPEG scan, or VP8 bitstream cannot reach a provider.
-    return decodeInIsolatedPhoton(bytes);
+    const pointer = decoder.__wbindgen_malloc(bytes.length, 1);
+    new Uint8Array(decoder.memory.buffer, pointer, bytes.length).set(bytes);
+    // The decoder takes ownership of the input buffer.
+    const image = decoder.photonimage_new_from_byteslice(pointer, bytes.length);
+    const dimensions = { width: decoder.photonimage_get_width(image) >>> 0, height: decoder.photonimage_get_height(image) >>> 0 };
+    decoder.__wbg_photonimage_free(image, 0);
+    reusableDecoder = decoder;
+    return dimensions;
   } catch {
     return null;
   }

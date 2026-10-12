@@ -1087,6 +1087,7 @@ export default function Home() {
   const credentialSelectionDrainActiveRef = useRef(false);
   const initialCredentialLoadPendingRef = useRef(true);
   const intakeDraftActiveRef = useRef(false);
+  const deferredWorkspaceRevisionRef = useRef(0);
   const workspaceRef = useRef<WorkspaceRecord | null>(null);
   const workspaceRevisionRef = useRef(0);
   const workspaceMutationRef = useRef(0);
@@ -1102,6 +1103,13 @@ export default function Home() {
   const canUseCredentials = useCallback(() => credentialHydratedRef.current, []);
   const handleIntakeDraftActive = useCallback((active: boolean) => {
     intakeDraftActiveRef.current = active;
+  }, []);
+  // Announce each deferred remote revision once; the periodic reconcile would
+  // otherwise repost it every 15 s over credential lock and error notices.
+  const deferRemoteWorkspace = useCallback((revision: number) => {
+    if (revision === deferredWorkspaceRevisionRef.current) return;
+    deferredWorkspaceRevisionRef.current = revision;
+    setLoadError(DEFERRED_REMOTE_WORKSPACE_MESSAGE);
   }, []);
 
   const openSettings = useCallback(() => {
@@ -1318,7 +1326,7 @@ export default function Home() {
           }
           if (restored.record && !workspaceRef.current && !pendingWorkspaceWriteRef.current
             && !workspaceConflictRecoveryRef.current && intakeDraftActiveRef.current) {
-            setLoadError(DEFERRED_REMOTE_WORKSPACE_MESSAGE);
+            deferRemoteWorkspace(restored.revision);
             return;
           }
           workspaceRevisionRef.current = restored.revision;
@@ -1400,7 +1408,7 @@ export default function Home() {
       }
     };
     void pumpWorkspaceStorage();
-  }, [presentWorkspaceConflict]);
+  }, [deferRemoteWorkspace, presentWorkspaceConflict]);
 
   const scheduleWorkspaceWrite = useCallback((record: WorkspaceRecord | null, failureMessage: string) => {
     const conflict = workspaceConflictRef.current;
@@ -1666,7 +1674,7 @@ export default function Home() {
       void loadWorkspace().then((restored) => {
         if (!active || restored.revision < revision || workspaceMutationRef.current !== mutation || workspaceDrainActiveRef.current || pendingWorkspaceWriteRef.current) return;
         if (restored.record && !workspaceRef.current && intakeDraftActiveRef.current) {
-          setLoadError(DEFERRED_REMOTE_WORKSPACE_MESSAGE);
+          deferRemoteWorkspace(restored.revision);
           return;
         }
         workspaceRevisionRef.current = restored.revision;
@@ -1708,7 +1716,7 @@ export default function Home() {
           || workspaceDrainActiveRef.current
           || pendingWorkspaceWriteRef.current) return;
         if (restored.record && !workspaceRef.current && intakeDraftActiveRef.current) {
-          setLoadError(DEFERRED_REMOTE_WORKSPACE_MESSAGE);
+          deferRemoteWorkspace(restored.revision);
           return;
         }
         workspaceRevisionRef.current = restored.revision;
@@ -1738,7 +1746,7 @@ export default function Home() {
       document.removeEventListener('visibilitychange', onVisibility);
       channel?.close();
     };
-  }, [startWorkspaceStoragePump]);
+  }, [deferRemoteWorkspace, startWorkspaceStoragePump]);
 
   const handleReport = (nextReport: FigureReport, previewUrl: string, credentialId: string) => {
     const nextWorkspace: WorkspaceRecord = {

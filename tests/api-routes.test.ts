@@ -3,6 +3,7 @@ import { POST as analyze } from '@/app/api/analyze/route';
 import { POST as validateConnection } from '@/app/api/validate-connection/route';
 import * as visionProbe from '@/lib/server/vision-probe';
 import { failureForNoSuccessfulAnalysis } from '@/lib/server/analysis-settlement';
+import { parseImageDataUrl } from '@/lib/server/image-data';
 import { ProviderRequestError } from '@/lib/server/provider-client';
 import { RequestAbortedError } from '@/lib/server/request-runtime';
 import type { AnalysisStreamEvent } from '@/lib/types';
@@ -103,6 +104,22 @@ describe('connection validation route', () => {
     expect(response.status).toBe(200);
     const body = await response.json() as { capabilities: unknown };
     expect(body.capabilities).toEqual({ transport: true, vision: true, structuredOutput: true, structuredMode: 'native-schema' });
+  });
+
+  it('reports an image decoder that cannot start as a retryable 503 instead of a corrupt probe image', async () => {
+    const truncatedJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0, 0x0b, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xff, 0xda, 0, 8, 1, 1, 0, 0, 0x3f, 0, 0, 0xff, 0xd9]);
+    // A failed decode drops the reusable decoder, so the probe must create one.
+    expect(() => parseImageDataUrl(`data:image/jpeg;base64,${truncatedJpeg.toString('base64')}`)).toThrow(/压缩数据损坏/);
+    vi.spyOn(WebAssembly, 'Instance').mockImplementation(function () {
+      throw new RangeError('WebAssembly.Instance(): Out of memory: Cannot allocate Wasm memory for new instance');
+    });
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const response = await validateConnection(jsonRequest('/api/validate-connection', requestCredential()));
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toMatchObject({ code: 'IMAGE_DECODER_UNAVAILABLE', retryable: true });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('probes the configured reasoning effort instead of silently downgrading it', async () => {
