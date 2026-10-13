@@ -13,24 +13,30 @@ export function markdownTableCell(value: string) {
   return value.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, '<br>');
 }
 
-// Model text may span lines; indent continuations so they stay inside the
-// list item instead of breaking the list.
-function continued(value: string) {
-  return value.replace(/\r?\n/g, '\n  ');
+// Model text may span lines; indent continuations to the item's content
+// column so paragraphs and sub-lists stay inside the list item.
+function continued(value: string, indent = '  ') {
+  return value.replace(/\r?\n/g, `\n${indent}`);
 }
 
 function bullets(items: string[], marker = '-') {
+  // Content starts after "- " (a task box is part of the content).
   return items.length ? items.map((item) => `${marker} ${continued(item)}`).join('\n') : '- 暂无可靠信息';
 }
 
 function numbered(items: string[]) {
-  return items.length ? items.map((item, index) => `${index + 1}. ${continued(item)}`).join('\n') : '- 暂无可靠信息';
+  return items.length ? items.map((item, index) => {
+    const prefix = `${index + 1}. `;
+    return `${prefix}${continued(item, ' '.repeat(prefix.length))}`;
+  }).join('\n') : '- 暂无可靠信息';
 }
 
 function reviewSection(review: NonNullable<FigureReport['review']>) {
-  const counts = review.requested !== undefined && review.succeeded !== undefined && review.failed !== undefined
-    ? `\n\n请求 ${review.requested} 个模型，成功 ${review.succeeded} 个，失败 ${review.failed} 个。`
+  const sentence = review.requested !== undefined && review.succeeded !== undefined && review.failed !== undefined
+    ? `请求 ${review.requested} 个模型，成功 ${review.succeeded} 个，失败 ${review.failed} 个。`
     : '';
+  // The server's synthesis note already starts with this sentence.
+  const counts = sentence && !review.synthesis_note.includes(sentence) ? `\n\n${sentence}` : '';
   const models = review.models.map((model) => `- ${model.provider} / ${model.model}（证据充分度：${model.confidence}）：${continued(model.core_message)}`).join('\n');
   const warnings = review.warnings?.length ? `\n\n### 复核提示\n${bullets(review.warnings)}` : '';
   return `## 多模型复核\n\n${continued(review.synthesis_note)}${counts}\n\n${models}${warnings}\n\n`;
@@ -39,7 +45,11 @@ function reviewSection(review: NonNullable<FigureReport['review']>) {
 /** The whole report as Markdown; backs both 复制完整分析 and 导出 Markdown. */
 export function reportToMarkdown(report: FigureReport) {
   const panels = report.panels.map((panel) => `### Panel ${panel.id} · ${panel.chart_type}\n\n${panel.purpose}\n\n- 可见元素：${continued(panel.visible_elements.join('；'))}\n- 视觉编码：${continued(panel.encodings.join('；'))}\n- 输入数据：${continued(panel.input_data.join('；'))}\n- 主要发现：${continued(panel.finding)}\n- 科学解读：${continued(panel.interpretation)}\n- 方法：${continued(panel.methods.join('；'))}\n- 证据：${panel.source_tags.join(' / ')}；证据充分度：${panel.confidence}`).join('\n\n');
-  const steps = report.reproduction.workflow_steps.map((step, index) => `${index + 1}. **${step.title}** — ${continued(step.detail)}\n   - 输出：${continued(step.output)}`).join('\n');
+  const steps = report.reproduction.workflow_steps.map((step, index) => {
+    const prefix = `${index + 1}. `;
+    const pad = ' '.repeat(prefix.length);
+    return `${prefix}**${step.title}** — ${continued(step.detail, pad)}\n${pad}- 输出：${continued(step.output, `${pad}  `)}`;
+  }).join('\n');
   const parameters = report.reproduction.parameters.map((parameter) => `| ${markdownTableCell(parameter.name)} | ${markdownTableCell(parameter.recommended)} | ${markdownTableCell(parameter.range)} | ${markdownTableCell(parameter.impact)} | ${parameter.source} / ${parameter.confidence} |`).join('\n');
   const uncertainties = report.uncertainties.map((item) => `| ${markdownTableCell(item.item)} | ${markdownTableCell(item.reason)} | ${markdownTableCell(item.resolution)} | ${markdownTableCell(item.importance)} |`).join('\n');
   const visual = report.visual_grammar;

@@ -168,7 +168,10 @@ describe('image input validation', () => {
   });
 
   it('keeps lowercase cell-line and compound identifiers while removing key-shaped tokens', () => {
-    const identifiers = 'pd.read_csv("data/sk-n-sh_scrna_counts.csv"); adata.obs["gsk_j4_treatment_group"]; sk-mel-28_vemurafenib_resistant.csv; xai-grok_style_panel_labels';
+    const identifiers = [
+      'pd.read_csv("data/sk-n-sh_scrna_counts.csv"); adata.obs["gsk_j4_treatment_group"]; sk-mel-28_vemurafenib_resistant.csv; xai-grok_style_panel_labels',
+      'pd.read_csv("data/sk-mel-28_BRAF_V600E_counts.csv"); peaks = "gsk_j4_KDM6B_H3K27me3_peaks.bed"; sk-n-sh_MYCN_knockdown_rep1.csv; sk-mel-28_DMSO_vs_PLX4720.csv',
+    ].join('\n');
     expect(redactSensitiveText(identifiers)).toBe(identifiers);
     const leaked = [
       `sk-proj-${'Ab3'.repeat(16)}`,

@@ -425,7 +425,8 @@ async function readPersistent() {
 // The default selection is deliberately not compared: a selection-only change
 // must not create a revision, because every other tab fails closed (aborting
 // its analysis) on any newer revision. commitPersistent stores the new default
-// at the same revision instead; open tabs keep their own pinned selection.
+// at the same revision instead (writeSelectionHint); open tabs keep their own
+// pinned selection.
 function samePersistentState(
   current: PersistentVault,
   credentials: ModelCredential[],
@@ -437,6 +438,33 @@ function samePersistentState(
     && current.sessionBarrierAll === sessionBarrierAll;
 }
 
+// Best effort: the default only seeds tabs without their own selection, so a
+// refused write (for example a full disk) must never fail the user's pick. It
+// runs in its own transaction and only when the vault is still at the
+// revision the selection was made against.
+function writeSelectionHint(db: IDBDatabase, hint: { selectedId: string; revision: number }) {
+  return new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE, 'readwrite');
+      const store = tx.objectStore(STORE);
+      const request = store.get(ACTIVE_KEY);
+      request.onsuccess = () => {
+        const decoded = decodePersistent(request.result);
+        if (decoded.corrupt || !request.result || decoded.vault.revision !== hint.revision
+          || decoded.vault.selectedId === hint.selectedId
+          || !decoded.vault.credentials.some((credential) => credential.id === hint.selectedId)) return;
+        try { store.put({ ...(request.result as PersistentVault), selectedId: hint.selectedId }, ACTIVE_KEY); }
+        catch { /* the hint is optional */ }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
 async function commitPersistent(
   credentials: ModelCredential[],
   selectedId: string,
@@ -446,8 +474,9 @@ async function commitPersistent(
   barrierState?: Pick<PersistentVault, 'sessionBarriers' | 'sessionBarrierAll'>,
 ) {
   const db = await database();
+  let selectionHint: { selectedId: string; revision: number } | null = null;
   try {
-    return await new Promise<{ revision: number; clearRevision: number; changed: boolean }>((resolve, reject) => {
+    const committed = await new Promise<{ revision: number; clearRevision: number; changed: boolean }>((resolve, reject) => {
       const tx = db.transaction(STORE, 'readwrite');
       const store = tx.objectStore(STORE);
       const request = store.get(ACTIVE_KEY);
@@ -498,7 +527,7 @@ async function commitPersistent(
           // hint changes, so the revision stays and nothing is broadcast. A
           // corrupt record is left for repairCorruptPersistent to replace.
           if (!decoded.corrupt && request.result && normalizedSelection !== decoded.vault.selectedId) {
-            store.put({ ...(request.result as PersistentVault), selectedId: normalizedSelection }, ACTIVE_KEY);
+            selectionHint = { selectedId: normalizedSelection, revision: decoded.vault.revision };
           }
           return;
         }
@@ -527,6 +556,8 @@ async function commitPersistent(
       tx.onerror = () => fail(tx.error || new Error('长期凭据保存失败。'));
       tx.onabort = () => fail(tx.error || new Error('长期凭据保存事务已取消。'));
     });
+    if (selectionHint) await writeSelectionHint(db, selectionHint);
+    return committed;
   } finally {
     db.close();
   }
