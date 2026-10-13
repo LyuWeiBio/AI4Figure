@@ -4,8 +4,9 @@
 import { ChangeEvent, DragEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { API_KEY_CHARACTER_MESSAGE, API_KEY_PATTERN } from '@/lib/credential-limits';
 import { PROVIDERS, resolveProviderEndpoint } from '@/lib/provider-config';
-import { ApiRequestError, consumeAnalysisStream, requestConnectionValidation } from '@/lib/client/api';
-import { commitCredentialVersioned, normalizeCredentialSnapshotSelection, shouldApplyCredentialSnapshot, type CommitResult } from '@/lib/client/credential-state';
+import { ApiRequestError, consumeAnalysisStream, fetchLocal, requestConnectionValidation } from '@/lib/client/api';
+import { reportToMarkdown } from '@/lib/client/report-markdown';
+import { commitCredentialVersioned, isCredentialStorageReset, normalizeCredentialSnapshotSelection, shouldApplyCredentialSnapshot, type CommitResult } from '@/lib/client/credential-state';
 import {
   CREDENTIAL_VAULT_BROADCAST_CHANNEL,
   CREDENTIAL_VAULT_LEGACY_V1_KEY,
@@ -58,6 +59,7 @@ type WorkspaceConflictState = {
 // Another tab's report must not replace a figure, legend or analysis that is
 // still being prepared here. The tab's workspace revision is left untouched, so
 // a report this tab produces later goes through the normal conflict prompt.
+const CREDENTIAL_STORAGE_RESET_MESSAGE = '浏览器中的本站存储已被重置（例如清除了站点数据）；本页已停用之前的密钥，并改用当前存储中的模型配置。';
 const DEFERRED_REMOTE_WORKSPACE_MESSAGE = '另一个标签页已保存新的分析报告；为保留当前输入与进行中的分析，本页暂未切换。生成本页报告时会请你选择保留哪一份，或刷新后查看。';
 
 function confidenceClass(value: Confidence) {
@@ -100,34 +102,17 @@ function BulletList({ items, tone = 'plain' }: { items: string[]; tone?: 'plain'
   );
 }
 
-function markdownCodeBlock(value: string, language: string) {
-  const longestBacktickRun = Math.max(0, ...(value.match(/`+/g) || []).map((run) => run.length));
-  const longestTildeRun = Math.max(0, ...(value.match(/~+/g) || []).map((run) => run.length));
-  const marker = longestBacktickRun <= longestTildeRun ? '`' : '~';
-  const markerLength = Math.max(3, Math.min(longestBacktickRun, longestTildeRun) + 1);
-  const fence = marker.repeat(markerLength);
-  return `${fence}${language}\n${value}\n${fence}`;
-}
-
-function markdownTableCell(value: string) {
-  return value.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, '<br>');
-}
-
-function reportToMarkdown(report: FigureReport) {
-  const panels = report.panels.map((panel) => `### Panel ${panel.id} · ${panel.chart_type}\n\n${panel.purpose}\n\n- 可见元素：${panel.visible_elements.join('；')}\n- 视觉编码：${panel.encodings.join('；')}\n- 主要发现：${panel.finding}\n- 科学解读：${panel.interpretation}\n- 方法：${panel.methods.join('；')}\n- 证据：${panel.source_tags.join(' / ')}；证据充分度：${panel.confidence}`).join('\n\n');
-  const steps = report.reproduction.workflow_steps.map((step, index) => `${index + 1}. **${step.title}** — ${step.detail}\n   - 输出：${step.output}`).join('\n');
-  const parameters = report.reproduction.parameters.map((parameter) => `| ${markdownTableCell(parameter.name)} | ${markdownTableCell(parameter.recommended)} | ${markdownTableCell(parameter.range)} | ${markdownTableCell(parameter.impact)} | ${parameter.source} / ${parameter.confidence} |`).join('\n');
-  const recommendedPrompt = report.reproduction.recommended_prompt;
-  const promptBlock = markdownCodeBlock(recommendedPrompt.prompt, 'text');
-  const pythonBlock = markdownCodeBlock(report.reproduction.python_code, 'python');
-  const rBlock = markdownCodeBlock(report.reproduction.r_code, 'r');
-  return `# ${report.overview.title}\n\n> ${report.overview.summary}\n\n## Figure 概览\n\n- 类型：${report.overview.figure_type}\n- 面板：${report.overview.panels_detected}\n- 证据充分度：${report.overview.overall_confidence}\n- 输入质量：${report.overview.input_quality}\n- 核心信息：${report.overview.core_message}\n\n## 科学问题与证据链\n\n**研究问题：** ${report.evidence_chain.question}\n\n**比较：** ${report.evidence_chain.comparison}\n\n### 观察\n${report.evidence_chain.observations.map((item) => `- ${item}`).join('\n')}\n\n### 支持的结论\n${report.evidence_chain.supported_conclusions.map((item) => `- ${item}`).join('\n')}\n\n### 不支持直接推出的结论\n${report.evidence_chain.unsupported_conclusions.map((item) => `- ${item}`).join('\n')}\n\n## Panel 逐图解析\n\n${panels}\n\n## 数据需求\n\n- 数据模态：${report.data_requirements.modality}\n- 必需文件：${report.data_requirements.files.join('；')}\n- 元数据字段：${report.data_requirements.metadata_fields.join('；')}\n- 统计单位：${report.data_requirements.statistical_unit}\n\n## 复现流程\n\n${steps}\n\n## 关键参数\n\n| 参数 | 推荐值 | 合理范围 | 对图形的影响 | 依据 |\n|---|---|---|---|---|\n${parameters}\n\n## 推荐复现 Prompt\n\n**${recommendedPrompt.title}**\n\n适用对象：${recommendedPrompt.target}\n\n### 使用前准备\n${recommendedPrompt.required_inputs.map((item) => `- ${item}`).join('\n')}\n\n### 预期交付\n${recommendedPrompt.expected_outputs.map((item) => `- ${item}`).join('\n')}\n\n${promptBlock}\n\n### 使用说明\n${recommendedPrompt.usage_notes.map((item) => `- ${item}`).join('\n')}\n\n## Python 框架\n\n${pythonBlock}\n\n## R 框架\n\n${rBlock}\n\n## 最小可复现清单\n${report.minimum_checklist.map((item) => `- [ ] ${item}`).join('\n')}\n`;
+// An explicit smooth scroll overrides the CSS reduced-motion fallback, so pick
+// the behavior from the user's setting.
+function scrollToTop() {
+  const reduceMotion = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  window.scrollTo({ top: 0, behavior: reduceMotion ? 'auto' : 'smooth' });
 }
 
 function Topbar({ onSettings, onHome, compact = false }: { onSettings: () => void; onHome?: () => void; compact?: boolean }) {
   return (
     <header className={`topbar ${compact ? 'compact' : ''}`}>
-      <button className="brand brand-button" type="button" onClick={onHome || (() => window.scrollTo({ top: 0, behavior: 'smooth' }))} aria-label="科研 Figure 复现工作台首页">
+      <button className="brand brand-button" type="button" onClick={onHome || scrollToTop} aria-label="科研 Figure 复现工作台首页">
         <strong>科研 Figure</strong><small>复现工作台</small>
       </button>
       <div className="topbar-center">生物图表分析与复现</div>
@@ -603,7 +588,7 @@ function Intake({
       const prepared = await prepareFigure(figure, controller.signal);
       if (controller.signal.aborted || generationRef.current !== generation) return;
       if (!canUseCredentials()) throw new Error('模型配置正在重新核对，本次分析未发送。');
-      const response = await fetch('/api/analyze', {
+      const response = await fetchLocal('/api/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Request-Id': requestId },
         body: JSON.stringify({
@@ -614,6 +599,7 @@ function Intake({
         signal: controller.signal,
       });
       let completedReport: FigureReport | undefined;
+      let reportCredentialId = requestCredentials[0].id;
       await consumeAnalysisStream(response, (event) => {
         if (generationRef.current !== generation || controller.signal.aborted) return;
         if (event.type === 'progress') {
@@ -621,12 +607,14 @@ function Intake({
           setPhaseMessage(event.message);
         } else if (event.type === 'complete') {
           completedReport = event.report;
+          // When the primary model fails, a reviewer writes the report.
+          if (requestCredentials.some((item) => item.id === event.credentialId)) reportCredentialId = event.credentialId!;
         }
       }, controller.signal);
       if (!completedReport) throw new Error('模型调用结束，但没有收到完整报告。');
       if (generationRef.current !== generation || controller.signal.aborted) return;
       setAnalyzing(false);
-      onReport(completedReport, prepared.dataUrl, requestCredentials[0].id);
+      onReport(completedReport, prepared.dataUrl, reportCredentialId);
     } catch (analysisError) {
       if (controller.signal.aborted || (analysisError instanceof DOMException && analysisError.name === 'AbortError')) {
         if (generationRef.current === generation) setPhaseMessage('分析已取消。');
@@ -820,7 +808,7 @@ function ReproductionReview({
     setPhaseMessage('正在发送两张已处理图片。');
     const comparedCandidate = value.candidateImage;
     try {
-      const response = await fetch('/api/analyze', {
+      const response = await fetchLocal('/api/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Request-Id': crypto.randomUUID() },
         body: JSON.stringify({
@@ -895,6 +883,11 @@ function ReportWorkspace({ workspace, credentials, defaultCredentialId, credenti
   };
 
   const setTab = (next: ReportTab) => updateWorkspace({ activeTab: next });
+  // In-content shortcuts unmount the focused button; follow it with focus.
+  const goToTab = (next: ReportTab) => {
+    setTab(next);
+    window.requestAnimationFrame(() => document.getElementById(`report-tab-${next}`)?.focus());
+  };
 
   const copyReport = async () => {
     try {
@@ -986,7 +979,7 @@ function ReportWorkspace({ workspace, credentials, defaultCredentialId, credenti
     <main className="report-shell">
       <Topbar onSettings={onSettings} onHome={onNew} compact />
       <header className="report-hero">
-        <div className="report-title-block"><div className="eyebrow">报告已生成</div><h1>{report.overview.title}</h1><p>{report.overview.summary}</p></div>
+        <div className="report-title-block"><div className="eyebrow" id="report-status">报告已生成</div><h1 id="report-title" tabIndex={-1} aria-describedby="report-status">{report.overview.title}</h1><p>{report.overview.summary}</p></div>
         <div className="report-actions"><button type="button" onClick={copyReport}>{copyState}</button><button type="button" onClick={download}>导出 Markdown</button><button className="primary" type="button" onClick={onNew}>分析另一张图</button></div>
       </header>
 
@@ -1030,10 +1023,10 @@ function ReportWorkspace({ workspace, credentials, defaultCredentialId, credenti
 
           {tab === 'reproduce' && (
             <>
-              <section className="prompt-entry-card"><div><span>复现 Prompt</span><h2>已整理可复制的复现任务说明</h2><p>发送前请补齐占位字段，并核对真实数据与统计单位。</p></div><button type="button" onClick={() => setTab('prompt')}>查看 Prompt</button></section>
+              <section className="prompt-entry-card"><div><span>复现 Prompt</span><h2>已整理可复制的复现任务说明</h2><p>发送前请补齐占位字段，并核对真实数据与统计单位。</p></div><button type="button" onClick={() => goToTab('prompt')}>查看 Prompt</button></section>
               <section className="report-section"><div className="section-kicker">复现流程</div><div className="section-title-row"><h2>复现步骤</h2><div className="tag-cloud">{report.reproduction.toolchain.map((tool, index) => <span key={index}>{tool}</span>)}</div></div><div className="workflow-list">{report.reproduction.workflow_steps.map((step, index) => <div key={`${step.title}-${index}`}><span>{String(index + 1).padStart(2, '0')}</span><div><h3>{step.title}</h3><p>{step.detail}</p><small>输出：{step.output}</small></div></div>)}</div></section>
               <section className="report-section"><div className="section-kicker">参数建议</div><h2>关键参数与合理范围</h2><div className="parameter-table"><div className="parameter-head"><span>参数</span><span>推荐值 / 范围</span><span>对图形的影响</span><span>依据</span></div>{report.reproduction.parameters.map((parameter, index) => <div className="parameter-row" key={`${parameter.name}-${index}`}><strong>{parameter.name}</strong><span><b>{parameter.recommended}</b><small>{parameter.range}</small></span><p>{parameter.impact}</p><span><SourceChip value={parameter.source} /><ConfidenceBadge value={parameter.confidence} /></span></div>)}</div></section>
-              <section className="report-section code-section"><div className="code-header"><div><div className="section-kicker">代码框架</div><h2>Python / R 代码框架</h2></div><div><button className={codeLanguage === 'python' ? 'active' : ''} type="button" onClick={() => setCodeLanguage('python')}>Python</button><button className={codeLanguage === 'r' ? 'active' : ''} type="button" onClick={() => setCodeLanguage('r')}>R</button><button type="button" onClick={copyCode} aria-live="polite">{codeCopyState}</button></div></div><pre><code>{codeLanguage === 'python' ? report.reproduction.python_code : report.reproduction.r_code}</code></pre><p className="export-spec"><strong>导出规格</strong>{report.reproduction.export_spec}</p></section>
+              <section className="report-section code-section"><div className="code-header"><div><div className="section-kicker">代码框架</div><h2>Python / R 代码框架</h2></div><div><button className={codeLanguage === 'python' ? 'active' : ''} type="button" aria-pressed={codeLanguage === 'python'} onClick={() => setCodeLanguage('python')}>Python</button><button className={codeLanguage === 'r' ? 'active' : ''} type="button" aria-pressed={codeLanguage === 'r'} onClick={() => setCodeLanguage('r')}>R</button><button type="button" onClick={copyCode} aria-live="polite">{codeCopyState}</button></div></div><pre><code>{codeLanguage === 'python' ? report.reproduction.python_code : report.reproduction.r_code}</code></pre><p className="export-spec"><strong>导出规格</strong>{report.reproduction.export_spec}</p></section>
               <section className="report-section"><div className="section-kicker">准备清单</div><h2>最小复现清单</h2><div className="checklist">{[...new Set(report.minimum_checklist)].map((item) => <label key={item}><input type="checkbox" checked={workspace.checkedItems.includes(item)} onChange={(event) => updateWorkspace({ checkedItems: event.target.checked ? [...new Set([...workspace.checkedItems, item])] : workspace.checkedItems.filter((entry) => entry !== item) })} /><span>{item}</span></label>)}</div></section>
             </>
           )}
@@ -1049,7 +1042,7 @@ function ReportWorkspace({ workspace, credentials, defaultCredentialId, credenti
                 <section><span>期望输出</span><h3>模型应交付</h3><BulletList items={report.reproduction.recommended_prompt.expected_outputs} tone="positive" /></section>
               </div>
               <section className="prompt-card"><header><div><span>Prompt 正文</span><strong>复现任务说明（草稿）</strong></div><button type="button" onClick={copyRecommendedPrompt}>{promptCopyState}</button></header><pre className="prompt-block"><code>{report.reproduction.recommended_prompt.prompt}</code></pre></section>
-              <section className="report-section prompt-usage"><div><div className="section-kicker">使用方法</div><h2>发送前核对</h2><BulletList items={report.reproduction.recommended_prompt.usage_notes} /></div><button className="prompt-next" type="button" onClick={() => setTab('compare')}>有复现图后进行图像对照</button></section>
+              <section className="report-section prompt-usage"><div><div className="section-kicker">使用方法</div><h2>发送前核对</h2><BulletList items={report.reproduction.recommended_prompt.usage_notes} /></div><button className="prompt-next" type="button" onClick={() => goToTab('compare')}>有复现图后进行图像对照</button></section>
             </>
           )}
 
@@ -1088,6 +1081,7 @@ export default function Home() {
   const initialCredentialLoadPendingRef = useRef(true);
   const intakeDraftActiveRef = useRef(false);
   const deferredWorkspaceRevisionRef = useRef(0);
+  const focusReportTitleRef = useRef(false);
   const workspaceRef = useRef<WorkspaceRecord | null>(null);
   const workspaceRevisionRef = useRef(0);
   const workspaceMutationRef = useRef(0);
@@ -1122,7 +1116,18 @@ export default function Home() {
 
   const closeSettings = useCallback(() => {
     setSettingsOpen(false);
-    window.requestAnimationFrame(() => settingsTriggerRef.current?.focus());
+    window.requestAnimationFrame(() => {
+      // The trigger may be gone: saving the first model replaces 添加第一个模型配置.
+      const trigger = settingsTriggerRef.current;
+      if (trigger?.isConnected && !(trigger instanceof HTMLButtonElement && trigger.disabled)) {
+        trigger.focus();
+        return;
+      }
+      const fallback = ['.model-picker select:not(:disabled)', '.model-picker-heading button:not(:disabled)', '.settings-button']
+        .map((selector) => document.querySelector<HTMLElement>(selector))
+        .find(Boolean);
+      fallback?.focus();
+    });
   }, []);
 
   const persistCredentials = useCallback(async (next: ModelCredential[], requestedSelection?: string) => {
@@ -1161,7 +1166,8 @@ export default function Home() {
         const recoveryGeneration = ++credentialLoadGenerationRef.current;
         try {
           const restored = await loadCredentialVault();
-          if (!shouldApplyCredentialSnapshot(recoveryGeneration, credentialLoadGenerationRef.current, restored.revision, vaultRevisionRef.current)) return false;
+          const reset = isCredentialStorageReset(recoveryGeneration, credentialLoadGenerationRef.current, restored.revision, vaultRevisionRef.current);
+          if (!reset && !shouldApplyCredentialSnapshot(recoveryGeneration, credentialLoadGenerationRef.current, restored.revision, vaultRevisionRef.current)) return false;
           const normalized = normalizeCredentialSnapshotSelection(restored.credentials, restored.selectedId);
           vaultRevisionRef.current = restored.revision;
           credentialHydratedRef.current = true;
@@ -1170,6 +1176,10 @@ export default function Home() {
           selectedCredentialRef.current = normalized.selectedId;
           setCredentials(normalized.credentials);
           setSelectedCredential(normalized.selectedId);
+          if (reset) {
+            setLoadError(CREDENTIAL_STORAGE_RESET_MESSAGE);
+            return false;
+          }
         } catch {
           if (recoveryGeneration !== credentialLoadGenerationRef.current) return false;
           credentialHydratedRef.current = false;
@@ -1194,7 +1204,12 @@ export default function Home() {
   const commitCredential = useCallback(async (credential: ModelCredential, expectedUpdatedAt?: string): Promise<CommitResult> => {
     const decision = commitCredentialVersioned(credentialsRef.current, credential, expectedUpdatedAt);
     if (!decision.ok) return decision;
-    return await persistCredentials(decision.next, credential.id) ? { ok: true } : { ok: false, reason: 'storage' };
+    // Adding a model selects it. Editing one (for example a reviewer's expired
+    // key) keeps the current primary unless nothing usable was selected.
+    const current = selectedCredentialRef.current;
+    const currentUsable = decision.next.some((item) => item.id === current && Boolean(item.endpoint));
+    const requestedSelection = expectedUpdatedAt === undefined || !currentUsable ? credential.id : undefined;
+    return await persistCredentials(decision.next, requestedSelection) ? { ok: true } : { ok: false, reason: 'storage' };
   }, [persistCredentials]);
 
   const removeCredential = useCallback(async (id: string) => {
@@ -1209,7 +1224,8 @@ export default function Home() {
     setCredentialEpoch((current) => current + 1);
     try {
       const version = await clearCredentialVault(credentialHydratedRef.current ? vaultRevisionRef.current : undefined);
-      if (!shouldApplyCredentialSnapshot(generation, credentialLoadGenerationRef.current, version.revision, vaultRevisionRef.current)) return;
+      // A completed clear is authoritative whatever its revision: storage is empty.
+      if (generation !== credentialLoadGenerationRef.current) return;
       vaultRevisionRef.current = version.revision;
       credentialHydratedRef.current = true;
       setCredentialHydrated(true);
@@ -1236,7 +1252,8 @@ export default function Home() {
         const recoveryGeneration = ++credentialLoadGenerationRef.current;
         try {
           const restored = await loadCredentialVault();
-          if (!shouldApplyCredentialSnapshot(recoveryGeneration, credentialLoadGenerationRef.current, restored.revision, vaultRevisionRef.current)) return;
+          const reset = isCredentialStorageReset(recoveryGeneration, credentialLoadGenerationRef.current, restored.revision, vaultRevisionRef.current);
+          if (!reset && !shouldApplyCredentialSnapshot(recoveryGeneration, credentialLoadGenerationRef.current, restored.revision, vaultRevisionRef.current)) return;
           const normalized = normalizeCredentialSnapshotSelection(restored.credentials, restored.selectedId);
           vaultRevisionRef.current = restored.revision;
           credentialHydratedRef.current = true;
@@ -1245,6 +1262,12 @@ export default function Home() {
           selectedCredentialRef.current = normalized.selectedId;
           setCredentials(normalized.credentials);
           setSelectedCredential(normalized.selectedId);
+          if (reset) {
+            setLoadError(normalized.credentials.length
+              ? `${CREDENTIAL_STORAGE_RESET_MESSAGE} 如需清除这些配置，请再次点击“清除所有密钥”。`
+              : CREDENTIAL_STORAGE_RESET_MESSAGE);
+            return;
+          }
         } catch {
           if (recoveryGeneration !== credentialLoadGenerationRef.current) return;
           credentialHydratedRef.current = false;
@@ -1564,8 +1587,9 @@ export default function Home() {
       // meanwhile; any such operation bumps the generation and wins.
       const generation = background ? credentialLoadGenerationRef.current : ++credentialLoadGenerationRef.current;
       void loadCredentialVault().then(async (restored) => {
+        const reset = isCredentialStorageReset(generation, credentialLoadGenerationRef.current, restored.revision, vaultRevisionRef.current);
         if (!active || restored.revision < minimumRevision
-          || !shouldApplyCredentialSnapshot(generation, credentialLoadGenerationRef.current, restored.revision, vaultRevisionRef.current)) return;
+          || (!reset && !shouldApplyCredentialSnapshot(generation, credentialLoadGenerationRef.current, restored.revision, vaultRevisionRef.current))) return;
         const normalized = normalizeCredentialSnapshotSelection(restored.credentials, restored.selectedId);
         let resolvedRevision = restored.revision;
         if (normalized.selectedId !== restored.selectedId) {
@@ -1573,7 +1597,8 @@ export default function Home() {
           resolvedRevision = version.revision;
         }
         if (!active || resolvedRevision < minimumRevision
-          || !shouldApplyCredentialSnapshot(generation, credentialLoadGenerationRef.current, resolvedRevision, vaultRevisionRef.current)) return;
+          || generation !== credentialLoadGenerationRef.current
+          || (!reset && resolvedRevision < vaultRevisionRef.current)) return;
         credentialHydratedRef.current = true;
         setCredentialHydrated(true);
         if (resolvedRevision === vaultRevisionRef.current
@@ -1588,7 +1613,9 @@ export default function Home() {
         setSelectedCredential(normalized.selectedId);
         setCredentialEpoch((current) => current + 1);
         setSettingsOpen(false);
-        setLoadError(restored.notice || (announce ? '另一个标签页已更新模型配置；当前页面已同步，未恢复旧密钥。' : '已重新核对本机模型配置。'));
+        setLoadError(restored.notice || (reset
+          ? CREDENTIAL_STORAGE_RESET_MESSAGE
+          : announce ? '另一个标签页已更新模型配置；当前页面已同步，未恢复旧密钥。' : '已重新核对本机模型配置。'));
       }).catch(() => {
         if (!active || generation !== credentialLoadGenerationRef.current) return;
         if (minimumRevision > vaultRevisionRef.current) {
@@ -1763,8 +1790,17 @@ export default function Home() {
     workspaceRef.current = nextWorkspace;
     setWorkspace(nextWorkspace);
     scheduleWorkspaceWrite(nextWorkspace, '报告已生成，但浏览器无法把工作区保存到本机。');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    // The Intake controls (and their focus) unmount; move focus to the report.
+    focusReportTitleRef.current = true;
+    scrollToTop();
   };
+
+  // Only a report generated in this tab takes focus; a restored or synced one does not.
+  useEffect(() => {
+    if (!workspace || !focusReportTitleRef.current) return;
+    focusReportTitleRef.current = false;
+    window.requestAnimationFrame(() => document.getElementById('report-title')?.focus({ preventScroll: true }));
+  }, [workspace]);
 
   const handleWorkspaceChange = useCallback((patch: Partial<WorkspaceRecord>) => {
     const current = workspaceRef.current;
@@ -1782,7 +1818,7 @@ export default function Home() {
     workspaceRef.current = null;
     setWorkspace(null);
     scheduleWorkspaceWrite(null, '页面已切换到新分析，但旧的本机工作区未能清除。');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    scrollToTop();
   }, [scheduleWorkspaceWrite]);
 
   const usableCredentials = credentials.filter((item) => Boolean(item.endpoint));

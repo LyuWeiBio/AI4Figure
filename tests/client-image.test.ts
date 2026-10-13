@@ -45,7 +45,23 @@ class FakeFileReader {
 
 afterEach(() => vi.unstubAllGlobals());
 
+function jpegWithLargeMetadataFile() {
+  // 20 APP2 (ICC) segments of 64 KiB put SOF and the EXIF orientation past 1.3 MB.
+  const segment = new Uint8Array(65_537);
+  segment.set([0xff, 0xe2, 0xff, 0xff]);
+  const tail = [0xff, 0xe1, 0x00, 0x22, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00, 0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00,
+    0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x32, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0xff, 0xd9];
+  return new File([new Uint8Array([0xff, 0xd8]), ...Array.from({ length: 20 }, () => segment), new Uint8Array(tail)], 'icc-heavy.jpg', { type: 'image/jpeg' });
+}
+
 describe('client image preparation', () => {
+  it('reads JPEG dimensions and orientation after more than 1 MB of ICC/XMP metadata', async () => {
+    const file = jpegWithLargeMetadataFile();
+    expect(file.size).toBeGreaterThan(1_300_000);
+    await expect(inspectFigure(file)).resolves.toMatchObject({ width: 50, height: 100, orientation: 6 });
+  });
+
   it('parses lossless WebP dimensions without treating the alpha bit as height data', async () => {
     await expect(inspectFigure(losslessWebpFile(1_237, 4_321, true))).resolves.toMatchObject({
       width: 1_237,

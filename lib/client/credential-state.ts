@@ -16,6 +16,22 @@ export function shouldApplyCredentialSnapshot(
   return startedGeneration === currentGeneration && snapshotRevision >= currentRevision;
 }
 
+/**
+ * Within one tab, loads, saves and clears are serialized and every newer
+ * operation bumps the generation. A current-generation load that returns a
+ * lower revision than the tab holds therefore means the browser storage was
+ * reset (for example, site data was cleared while the tab was open). That
+ * snapshot is authoritative: the tab must drop the keys it still holds.
+ */
+export function isCredentialStorageReset(
+  startedGeneration: number,
+  currentGeneration: number,
+  snapshotRevision: number,
+  currentRevision: number,
+) {
+  return startedGeneration === currentGeneration && snapshotRevision < currentRevision;
+}
+
 export function normalizeCredentialSnapshotSelection(credentials: ModelCredential[], selectedId: string) {
   const usable = credentials.filter((credential) => Boolean(credential.endpoint));
   return {

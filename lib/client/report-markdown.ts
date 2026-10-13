@@ -1,0 +1,172 @@
+import type { FigureReport } from '../types';
+
+export function markdownCodeBlock(value: string, language: string) {
+  const longestBacktickRun = Math.max(0, ...(value.match(/`+/g) || []).map((run) => run.length));
+  const longestTildeRun = Math.max(0, ...(value.match(/~+/g) || []).map((run) => run.length));
+  const marker = longestBacktickRun <= longestTildeRun ? '`' : '~';
+  const markerLength = Math.max(3, Math.min(longestBacktickRun, longestTildeRun) + 1);
+  const fence = marker.repeat(markerLength);
+  return `${fence}${language}\n${value}\n${fence}`;
+}
+
+export function markdownTableCell(value: string) {
+  return value.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, '<br>');
+}
+
+// Model text may span lines; indent continuations so they stay inside the
+// list item instead of breaking the list.
+function continued(value: string) {
+  return value.replace(/\r?\n/g, '\n  ');
+}
+
+function bullets(items: string[], marker = '-') {
+  return items.length ? items.map((item) => `${marker} ${continued(item)}`).join('\n') : '- 暂无可靠信息';
+}
+
+function numbered(items: string[]) {
+  return items.length ? items.map((item, index) => `${index + 1}. ${continued(item)}`).join('\n') : '- 暂无可靠信息';
+}
+
+function reviewSection(review: NonNullable<FigureReport['review']>) {
+  const counts = review.requested !== undefined && review.succeeded !== undefined && review.failed !== undefined
+    ? `\n\n请求 ${review.requested} 个模型，成功 ${review.succeeded} 个，失败 ${review.failed} 个。`
+    : '';
+  const models = review.models.map((model) => `- ${model.provider} / ${model.model}（证据充分度：${model.confidence}）：${continued(model.core_message)}`).join('\n');
+  const warnings = review.warnings?.length ? `\n\n### 复核提示\n${bullets(review.warnings)}` : '';
+  return `## 多模型复核\n\n${continued(review.synthesis_note)}${counts}\n\n${models}${warnings}\n\n`;
+}
+
+/** The whole report as Markdown; backs both 复制完整分析 and 导出 Markdown. */
+export function reportToMarkdown(report: FigureReport) {
+  const panels = report.panels.map((panel) => `### Panel ${panel.id} · ${panel.chart_type}\n\n${panel.purpose}\n\n- 可见元素：${continued(panel.visible_elements.join('；'))}\n- 视觉编码：${continued(panel.encodings.join('；'))}\n- 输入数据：${continued(panel.input_data.join('；'))}\n- 主要发现：${continued(panel.finding)}\n- 科学解读：${continued(panel.interpretation)}\n- 方法：${continued(panel.methods.join('；'))}\n- 证据：${panel.source_tags.join(' / ')}；证据充分度：${panel.confidence}`).join('\n\n');
+  const steps = report.reproduction.workflow_steps.map((step, index) => `${index + 1}. **${step.title}** — ${continued(step.detail)}\n   - 输出：${continued(step.output)}`).join('\n');
+  const parameters = report.reproduction.parameters.map((parameter) => `| ${markdownTableCell(parameter.name)} | ${markdownTableCell(parameter.recommended)} | ${markdownTableCell(parameter.range)} | ${markdownTableCell(parameter.impact)} | ${parameter.source} / ${parameter.confidence} |`).join('\n');
+  const uncertainties = report.uncertainties.map((item) => `| ${markdownTableCell(item.item)} | ${markdownTableCell(item.reason)} | ${markdownTableCell(item.resolution)} | ${markdownTableCell(item.importance)} |`).join('\n');
+  const visual = report.visual_grammar;
+  const recommendedPrompt = report.reproduction.recommended_prompt;
+  const promptBlock = markdownCodeBlock(recommendedPrompt.prompt, 'text');
+  const pythonBlock = markdownCodeBlock(report.reproduction.python_code, 'python');
+  const rBlock = markdownCodeBlock(report.reproduction.r_code, 'r');
+  return `# ${report.overview.title}
+
+> ${report.overview.summary.replace(/\r?\n/g, '\n> ')}
+
+- 分析模型：${report.meta.provider} / ${report.meta.model}
+- 生成时间：${report.meta.generated_at}
+
+${report.review ? reviewSection(report.review) : ''}## Figure 概览
+
+- 类型：${report.overview.figure_type}
+- 面板：${report.overview.panels_detected}
+- 证据充分度：${report.overview.overall_confidence}
+- 输入质量：${continued(report.overview.input_quality)}
+- 核心信息：${continued(report.overview.core_message)}
+
+## 科学问题与证据链
+
+**研究问题：** ${report.evidence_chain.question}
+
+**比较：** ${report.evidence_chain.comparison}
+
+### 观察
+${bullets(report.evidence_chain.observations)}
+
+### 支持的结论
+${bullets(report.evidence_chain.supported_conclusions)}
+
+### 不支持直接推出的结论
+${bullets(report.evidence_chain.unsupported_conclusions)}
+
+### 潜在混杂
+${bullets(report.evidence_chain.confounders)}
+
+## Panel 逐图解析
+
+${panels}
+
+## 版式与视觉编码
+
+- 布局：${continued(visual.layout)}
+- 字体：${continued(visual.typography)}
+- 坐标轴：${continued(visual.axes)}
+- 图例：${continued(visual.legends)}
+- 标注：${continued(visual.annotations)}
+- 配色：${continued(visual.palette.join('；'))}
+
+## 数据需求
+
+- 数据模态：${continued(report.data_requirements.modality)}
+- 必需文件：${continued(report.data_requirements.files.join('；'))}
+- 元数据字段：${continued(report.data_requirements.metadata_fields.join('；'))}
+- 统计单位：${continued(report.data_requirements.statistical_unit)}
+
+### 预处理路径
+${numbered(report.data_requirements.preprocessing)}
+
+### 质量控制
+${bullets(report.data_requirements.qc)}
+
+## 复现流程
+
+工具链：${report.reproduction.toolchain.join('、')}
+
+${steps}
+
+## 关键参数
+
+| 参数 | 推荐值 | 合理范围 | 对图形的影响 | 依据 |
+|---|---|---|---|---|
+${parameters}
+
+## 推荐复现 Prompt
+
+**${recommendedPrompt.title}**
+
+适用对象：${recommendedPrompt.target}
+
+### 使用前准备
+${bullets(recommendedPrompt.required_inputs)}
+
+### 预期交付
+${bullets(recommendedPrompt.expected_outputs)}
+
+${promptBlock}
+
+### 使用说明
+${bullets(recommendedPrompt.usage_notes)}
+
+## Python 框架
+
+${pythonBlock}
+
+## R 框架
+
+${rBlock}
+
+**导出规格：** ${continued(report.reproduction.export_spec)}
+
+## 核查
+
+### 数值核查
+${bullets(report.validation.numeric_checks)}
+
+### 视觉核查
+${bullets(report.validation.visual_checks)}
+
+### 敏感性分析
+${bullets(report.validation.sensitivity_tests)}
+
+### 常见失败点
+${bullets(report.validation.common_failures)}
+
+## 不确定项与补证路径
+
+${report.uncertainties.length ? `| 事项 | 原因 | 核实方式 | 重要性 |\n|---|---|---|---|\n${uncertainties}` : '- 暂无可靠信息'}
+
+## 仍需确认的信息
+${numbered(report.follow_up_questions)}
+
+## 最小可复现清单
+${bullets(report.minimum_checklist, '- [ ]')}
+`;
+}

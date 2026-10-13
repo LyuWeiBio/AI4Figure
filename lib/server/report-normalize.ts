@@ -1,12 +1,19 @@
 import type { ComparisonReport, FigureReport, ProviderId } from '../types';
 import type { ComparisonModelOutput, FigureModelOutput } from './report-schemas';
 
+// Generated keys mix upper case, lower case and digits over a long tail.
+// Identifiers a model writes (lowercased cell lines such as sk-n-sh_counts,
+// compounds such as gsk_j4_dose) do not, and must survive in code and lists.
+function looksLikeGeneratedKey(tail: string) {
+  return tail.length >= 20 && /[a-z]/.test(tail) && /[A-Z]/.test(tail) && /[0-9]/.test(tail);
+}
+
 export function redactSensitiveText(value: string, secrets: string[] = []): string {
-  let redacted = value
-    .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, '[API_KEY_REMOVED]')
-    .replace(/\bAIza[A-Za-z0-9_-]{20,}\b/g, '[API_KEY_REMOVED]')
-    .replace(/\bgsk_[A-Za-z0-9_-]{12,}\b/g, '[API_KEY_REMOVED]')
-    .replace(/\bxai-[A-Za-z0-9_-]{12,}\b/g, '[API_KEY_REMOVED]');
+  // The request's own key is removed exactly below; these patterns are only a
+  // net for other well-formed keys.
+  let redacted = value.replace(/\b(?:sk-|AIza|gsk_|xai-)([A-Za-z0-9_-]{12,})\b/g, (match, tail: string) => (
+    looksLikeGeneratedKey(tail) ? '[API_KEY_REMOVED]' : match
+  ));
   for (const secret of secrets) {
     if (secret.length >= 8) redacted = redacted.split(secret).join('[API_KEY_REMOVED]');
   }

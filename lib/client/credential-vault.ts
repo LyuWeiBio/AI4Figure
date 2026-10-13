@@ -424,8 +424,8 @@ async function readPersistent() {
 
 // The default selection is deliberately not compared: a selection-only change
 // must not create a revision, because every other tab fails closed (aborting
-// its analysis) on any newer revision. The hint is refreshed with the next
-// real write instead.
+// its analysis) on any newer revision. commitPersistent stores the new default
+// at the same revision instead; open tabs keep their own pinned selection.
 function samePersistentState(
   current: PersistentVault,
   credentials: ModelCredential[],
@@ -494,6 +494,12 @@ async function commitPersistent(
           || nextSessionBarrierAll !== decoded.vault.sessionBarrierAll;
         if (!forceRevision && !metadataChanged && samePersistentState(decoded.vault, credentials, nextSessionBarriers, nextSessionBarrierAll)) {
           result = { revision: decoded.vault.revision, clearRevision: decoded.vault.clearRevision, changed: false };
+          // Remember the pick as the default for new tabs and sessions. Only the
+          // hint changes, so the revision stays and nothing is broadcast. A
+          // corrupt record is left for repairCorruptPersistent to replace.
+          if (!decoded.corrupt && request.result && normalizedSelection !== decoded.vault.selectedId) {
+            store.put({ ...(request.result as PersistentVault), selectedId: normalizedSelection }, ACTIVE_KEY);
+          }
           return;
         }
         const initializesSessionMetadataAtRevisionZero = request.result === undefined

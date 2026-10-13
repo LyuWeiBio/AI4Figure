@@ -6,6 +6,7 @@ import { failureForNoSuccessfulAnalysis } from '@/lib/server/analysis-settlement
 import { parseImageDataUrl } from '@/lib/server/image-data';
 import { ProviderRequestError } from '@/lib/server/provider-client';
 import { RequestAbortedError } from '@/lib/server/request-runtime';
+import { analysisStreamEventSchema } from '@/lib/runtime-schemas';
 import type { AnalysisStreamEvent } from '@/lib/types';
 import { rawFigureReport, secondTinyPngBase64, tinyPngBase64 } from './fixtures';
 
@@ -291,7 +292,9 @@ describe('analysis route orchestration', () => {
     expect(response.status).toBe(200);
     const events = (await response.text()).trim().split('\n').map((line) => JSON.parse(line) as AnalysisStreamEvent);
     const complete = events.find((event) => event.type === 'complete');
-    expect(complete).toMatchObject({ type: 'complete', report: { overview: { title: '测试 Figure' } } });
+    // The failed primary did not write the report; the event names the model that did.
+    expect(complete).toMatchObject({ type: 'complete', report: { overview: { title: '测试 Figure' } }, credentialId: 'good-model' });
+    expect(analysisStreamEventSchema.safeParse(complete).success).toBe(true);
     if (complete?.type === 'complete') expect(complete.warnings?.[0]).toContain('bad-model');
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });

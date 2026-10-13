@@ -62,6 +62,7 @@ export const analysisStreamEventSchema = z.discriminatedUnion('type', [
     report: figureReportSchema.optional(),
     comparison: comparisonReportSchema.optional(),
     warnings: z.array(z.string().trim().min(1).max(4_000)).max(12).optional(),
+    credentialId: z.string().min(1).max(120).optional(),
   }).strict().superRefine((value, context) => {
     if (Boolean(value.report) === Boolean(value.comparison)) {
       context.addIssue({ code: 'custom', message: '完成事件必须且只能包含一种结果。' });
