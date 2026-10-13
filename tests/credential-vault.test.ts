@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { IDBKeyRange, indexedDB } from 'fake-indexeddb';
+import { IDBKeyRange, IDBObjectStore, indexedDB } from 'fake-indexeddb';
 import { clearCredentialVault, CredentialVaultConflictError, CredentialVaultPartialClearError, invalidateCredentialVaultOperations, loadCredentialVault, saveCredentialVault } from '@/lib/client/credential-vault';
 import type { ModelCredential } from '@/lib/types';
 
@@ -1177,6 +1177,23 @@ describe('credential vault persistence', () => {
     const restoredA = await loadCredentialVault();
     expect(restoredA.selectedId).toBe('r1');
     expect(restoredA.revision).toBe(saved.revision);
+  });
+
+  it('keeps a model pick when the browser refuses the optional new-tab default write', async () => {
+    const { sessionStorage } = installStorage();
+    const first = credential('remembered', 'r1');
+    const second = credential('remembered', 'r2');
+    const added = await saveCredentialVault([second, first], 'r2');
+    const put = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(() => {
+      throw new DOMException('Quota exceeded', 'QuotaExceededError');
+    });
+    try {
+      await expect(saveCredentialVault([second, first], 'r1', added.revision)).resolves.toMatchObject({ revision: added.revision });
+    } finally {
+      put.mockRestore();
+    }
+    expect(sessionStorage.getItem('ai4figure-selected-model-v2')).toBe('r1');
+    expect((await loadCredentialVault()).selectedId).toBe('r1');
   });
 
   it('reports a lower revision after the browser wipes site data, which the page treats as a reset', async () => {

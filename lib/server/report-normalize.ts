@@ -1,11 +1,14 @@
 import type { ComparisonReport, FigureReport, ProviderId } from '../types';
 import type { ComparisonModelOutput, FigureModelOutput } from './report-schemas';
 
-// Generated keys mix upper case, lower case and digits over a long tail.
-// Identifiers a model writes (lowercased cell lines such as sk-n-sh_counts,
-// compounds such as gsk_j4_dose) do not, and must survive in code and lists.
+// Generated keys contain a long unbroken run mixing upper case, lower case and
+// digits. Identifiers a model writes are short words joined by '_' or '-'
+// (sk-n-sh_counts, sk-mel-28_BRAF_V600E, gsk_j4_KDM6B_H3K27me3) and must
+// survive in code and lists.
 function looksLikeGeneratedKey(tail: string) {
-  return tail.length >= 20 && /[a-z]/.test(tail) && /[A-Z]/.test(tail) && /[0-9]/.test(tail);
+  return tail.length >= 20 && tail.split(/[-_]/).some((segment) => (
+    segment.length >= 12 && /[a-z]/.test(segment) && /[A-Z]/.test(segment) && /[0-9]/.test(segment)
+  ));
 }
 
 export function redactSensitiveText(value: string, secrets: string[] = []): string {
