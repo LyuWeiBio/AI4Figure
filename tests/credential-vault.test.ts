@@ -1179,6 +1179,32 @@ describe('credential vault persistence', () => {
     expect(restoredA.revision).toBe(saved.revision);
   });
 
+  it('reports a lower revision after the browser wipes site data, which the page treats as a reset', async () => {
+    const { localStorage } = installStorage();
+    let saved = await saveCredentialVault([credential('remembered', 'r1')], 'r1');
+    saved = await saveCredentialVault([credential('remembered', 'r1'), credential('remembered', 'r2')], 'r1', saved.revision);
+    expect(saved.revision).toBeGreaterThan(1);
+    await deleteDatabase();
+    localStorage.clear();
+    const reloaded = await loadCredentialVault();
+    expect(reloaded.revision).toBeLessThan(saved.revision);
+    expect(reloaded.credentials.filter((entry) => entry.secretPersistence === 'remembered')).toEqual([]);
+  });
+
+  it('remembers the latest pick as the default for new tabs without a new revision', async () => {
+    const { localStorage } = installStorage();
+    const first = credential('remembered', 'r1');
+    const second = credential('remembered', 'r2');
+    const added = await saveCredentialVault([second, first], 'r2');
+    const picked = await saveCredentialVault([second, first], 'r1', added.revision);
+    expect(picked.revision).toBe(added.revision);
+
+    vi.stubGlobal('window', { sessionStorage: new MemoryStorage(), localStorage });
+    const fresh = await loadCredentialVault();
+    expect(fresh.selectedId).toBe('r1');
+    expect(fresh.revision).toBe(added.revision);
+  });
+
   it('pins the model a tab adopted so another tab\'s save does not switch it', async () => {
     const tabA = installStorage();
     const first = credential('remembered', 'r1');

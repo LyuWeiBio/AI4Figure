@@ -56,7 +56,28 @@ export class ProviderRequestError extends Error {
 const outboundGate = new AsyncInFlightGate(8);
 const MAX_PROVIDER_RESPONSE_BYTES = 2_000_000;
 
-function providerErrorMessage(status: number): string {
+// Map only machine-readable fields of an error body; provider text is never echoed.
+function providerErrorReason(errorBody: string): 'invalid-key' | 'region' | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(errorBody);
+  } catch {
+    return null;
+  }
+  const root = objectValue(Array.isArray(parsed) ? parsed[0] : parsed);
+  const error = objectValue(root.error);
+  const reasons = (Array.isArray(error.details) ? error.details : []).map((detail) => textValue(objectValue(detail).reason));
+  if (reasons.includes('API_KEY_INVALID') || reasons.includes('API_KEY_EXPIRED')) return 'invalid-key';
+  // Google reports unsupported locations and regions that require billing as
+  // FAILED_PRECONDITION; OpenAI uses a dedicated error code.
+  if (textValue(error.status) === 'FAILED_PRECONDITION' || textValue(error.code) === 'unsupported_country_region_territory') return 'region';
+  return null;
+}
+
+function providerErrorMessage(status: number, errorBody = ''): string {
+  const reason = status === 400 || status === 403 ? providerErrorReason(errorBody) : null;
+  if (reason === 'invalid-key') return 'API Key 无效或已过期，请重新复制完整密钥后再试。';
+  if (reason === 'region') return '提供商拒绝了来自当前地区的请求，或该地区需要先开通计费；请确认账户与网络所在地区受支持。';
   if (status === 400 || status === 404 || status === 422) return '提供商拒绝了请求，请检查模型 ID、图片能力、结构化输出和推理参数。';
   if (status === 401) return 'API Key 无效、已撤销或没有访问该模型的权限。';
   if (status === 402) return '提供商账户余额或计费状态异常。';
@@ -424,10 +445,12 @@ export async function callProvider<T>(
     }
     if (!response.ok) {
       const mayFallback = credential.provider === 'compatible' && mode === 'native-schema' && (response.status === 400 || response.status === 422);
-      const errorHint = mayFallback ? await readCompatibleErrorHint(response, child.signal) : '';
+      // 400/403 bodies name the real cause (an invalid key, an unsupported region).
+      const readHint = mayFallback || response.status === 400 || response.status === 403;
+      const errorHint = readHint ? await readCompatibleErrorHint(response, child.signal) : '';
       context.throwIfAborted();
       if (child.timedOut()) throw new ProviderRequestError('模型在本阶段时限内未完成。', 504, 'PROVIDER_TIMEOUT');
-      if (!mayFallback) await response.body?.cancel().catch(() => undefined);
+      if (!readHint) await response.body?.cancel().catch(() => undefined);
       return { response, body: { text: errorHint, bytes: new TextEncoder().encode(errorHint).byteLength }, mode, failed: true as const };
     }
     let body: { text: string; bytes: number };
@@ -455,7 +478,7 @@ export async function callProvider<T>(
       attempt = await perform('json-object');
     }
     if (attempt.failed) {
-      throw new ProviderRequestError(providerErrorMessage(attempt.response.status), attempt.response.status, 'PROVIDER_HTTP_ERROR');
+      throw new ProviderRequestError(providerErrorMessage(attempt.response.status, attempt.body.text), attempt.response.status, 'PROVIDER_HTTP_ERROR');
     }
     const extracted = extractProviderText(credential.provider, credential.endpoint, attempt.payload);
     if (!extracted.text.trim()) throw new ProviderRequestError('模型没有返回可读取的结构化内容。', 502, 'PROVIDER_EMPTY_OUTPUT');

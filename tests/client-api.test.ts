@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { consumeAnalysisStream, requestConnectionValidation } from '@/lib/client/api';
+import { consumeAnalysisStream, fetchLocal, requestConnectionValidation } from '@/lib/client/api';
 import { rawFigureReport } from './fixtures';
 
 const requestId = '12345678-test-request';
@@ -88,5 +88,33 @@ describe('connection result validation', () => {
       headers: { 'content-type': 'application/json' },
     })));
     await expect(requestConnectionValidation({}, expected)).rejects.toMatchObject({ problem: { code: 'CONNECTION_RESULT_MISMATCH' } });
+  });
+});
+
+describe('local server failures', () => {
+  it('reports an unreachable local server in Chinese and keeps cancellation unchanged', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch')));
+    await expect(requestConnectionValidation({}, { provider: 'openai', model: 'm', endpoint: 'https://api.openai.com/v1/responses' }))
+      .rejects.toMatchObject({ problem: { code: 'LOCAL_SERVER_UNREACHABLE', retryable: true } });
+
+    const controller = new AbortController();
+    controller.abort(new Error('custom reason'));
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('custom reason')));
+    await expect(fetchLocal('/api/analyze', { signal: controller.signal })).rejects.toThrow('custom reason');
+  });
+
+  it('reports a stream that breaks mid-analysis as an interrupted local connection', async () => {
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(`${JSON.stringify({ type: 'progress', requestId, phase: 'analyzing', message: '进行中' })}\n`));
+      },
+      pull(controller) {
+        controller.error(new TypeError('network error'));
+      },
+    });
+    const response = new Response(body, { status: 200, headers: { 'content-type': 'application/x-ndjson', 'x-request-id': requestId } });
+    await expect(consumeAnalysisStream(response, () => undefined, new AbortController().signal))
+      .rejects.toMatchObject({ problem: { code: 'LOCAL_STREAM_INTERRUPTED', requestId, retryable: true } });
   });
 });

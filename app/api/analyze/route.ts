@@ -381,7 +381,8 @@ export async function POST(request: Request) {
       }
       phase = 'finalizing';
       emit({ type: 'progress', requestId: context.id, phase: 'finalizing', message: '正在执行最终结构校验与敏感信息清理。' });
-      emit({ type: 'complete', requestId: context.id, report, warnings });
+      // Name the credential that wrote the report: when the primary fails, a reviewer leads.
+      emit({ type: 'complete', requestId: context.id, report, warnings, credentialId: lead.credential.id });
     } catch (error) {
       const problem = errorProblem(error, context.id, phase);
       safeLog({ requestId: context.id, event: 'error', task: parsed.task, stage: phase, errorCode: problem.code, durationMs: Date.now() - context.startedAt });

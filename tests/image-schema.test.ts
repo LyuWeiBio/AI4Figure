@@ -4,7 +4,7 @@ import { parseCredential } from '@/lib/server/credential-input';
 import { ImageInputError, parseImageDataUrl } from '@/lib/server/image-data';
 import { tinyPngBase64 } from './fixtures';
 import { comparisonModelOutputSchema, figureModelOutputSchema, parseModelOutput } from '@/lib/server/report-schemas';
-import { normalizeReport } from '@/lib/server/report-normalize';
+import { normalizeReport, redactSensitiveText } from '@/lib/server/report-normalize';
 import { createVisionProbes } from '@/lib/server/vision-probe';
 import { rawFigureReport } from './fixtures';
 
@@ -165,6 +165,19 @@ describe('image input validation', () => {
     expect(failure).toBeInstanceOf(ImageInputError);
     expect(failure).toMatchObject({ status: 503, code: 'IMAGE_DECODER_UNAVAILABLE', retryable: true });
     expect(parseImageDataUrl(png)).toMatchObject({ width: 48, height: 48 });
+  });
+
+  it('keeps lowercase cell-line and compound identifiers while removing key-shaped tokens', () => {
+    const identifiers = 'pd.read_csv("data/sk-n-sh_scrna_counts.csv"); adata.obs["gsk_j4_treatment_group"]; sk-mel-28_vemurafenib_resistant.csv; xai-grok_style_panel_labels';
+    expect(redactSensitiveText(identifiers)).toBe(identifiers);
+    const leaked = [
+      `sk-proj-${'Ab3'.repeat(16)}`,
+      `sk-ant-api03-${'xY7'.repeat(30)}`,
+      `AIzaSy${'Bq4'.repeat(11)}`,
+      `gsk_${'mN2'.repeat(17)}`,
+    ];
+    for (const key of leaked) expect(redactSensitiveText(`key: ${key} end`)).toBe('key: [API_KEY_REMOVED] end');
+    expect(redactSensitiveText('own sk-lowercaseonlysecretvalue here', ['sk-lowercaseonlysecretvalue'])).toBe('own [API_KEY_REMOVED] here');
   });
 
   it('rejects unsupported lossless WebP bitstream versions', () => {

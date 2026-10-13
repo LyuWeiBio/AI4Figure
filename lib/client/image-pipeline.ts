@@ -154,8 +154,11 @@ export async function inspectFigure(file: File, signal?: AbortSignal) {
   if (!SUPPORTED_TYPES.includes(file.type as (typeof SUPPORTED_TYPES)[number])) throw new Error('请上传 PNG、JPG 或 WebP 格式的 Figure。');
   if (file.size > MAX_INPUT_BYTES) throw new Error('图片超过 15 MB，请先导出更小的截图。');
   let prefix: Uint8Array;
+  // PNG and WebP sizes sit at fixed early offsets. A JPEG's SOF and EXIF can
+  // follow megabytes of ICC/XMP segments, so read the whole (≤15 MB) file.
+  const headerBytes = file.type === 'image/jpeg' ? file.size : Math.min(file.size, 1_050_000);
   try {
-    prefix = new Uint8Array(await file.slice(0, Math.min(file.size, 1_050_000)).arrayBuffer());
+    prefix = new Uint8Array(await file.slice(0, headerBytes).arrayBuffer());
   } catch (error) {
     throw userFacingImageError(error);
   }

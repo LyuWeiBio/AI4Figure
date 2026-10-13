@@ -255,6 +255,25 @@ describe('provider adapter', () => {
     context.dispose();
   });
 
+  it('names an invalid Gemini key and an unsupported region instead of blaming the model settings', async () => {
+    const gemini = credential({ provider: 'gemini', endpoint: 'https://generativelanguage.googleapis.com/v1beta/interactions' });
+    const cases = [
+      { target: gemini, status: 400, body: { error: { code: 400, status: 'INVALID_ARGUMENT', message: 'API key not valid. Please pass a valid API key.', details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'API_KEY_INVALID' }] } }, message: /API Key 无效或已过期/ },
+      { target: gemini, status: 400, body: [{ error: { code: 400, status: 'FAILED_PRECONDITION', message: 'User location is not supported for the API use.' } }], message: /当前地区/ },
+      { target: credential(), status: 403, body: { error: { code: 'unsupported_country_region_territory', message: 'Country, region, or territory not supported' } }, message: /当前地区/ },
+      { target: gemini, status: 400, body: { error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Invalid value at contents' } }, message: /模型 ID/ },
+    ];
+    for (const entry of cases) {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify(entry.body), { status: entry.status })));
+      const context = createRequestContext(new Request('http://local.test'), 5_000);
+      const failure = await callProvider(entry.target, task, context, 4_000).catch((error: unknown) => error);
+      expect(failure).toMatchObject({ status: entry.status, code: 'PROVIDER_HTTP_ERROR', retryable: false });
+      expect((failure as Error).message).toMatch(entry.message);
+      expect((failure as Error).message).not.toContain('API key not valid');
+      context.dispose();
+    }
+  });
+
   it('removes Anthropic-unsupported constraints from the wire schema only', () => {
     const schema = {
       type: 'object',

@@ -166,7 +166,7 @@ export type AnalysisPhase = 'queued' | 'preparing' | 'analyzing' | 'synthesizing
 
 export type AnalysisStreamEvent =
   | { type: 'progress'; requestId: string; phase: AnalysisPhase; message: string; completed?: number; total?: number }
-  | { type: 'complete'; requestId: string; report?: FigureReport; comparison?: ComparisonReport; warnings?: string[] }
+  | { type: 'complete'; requestId: string; report?: FigureReport; comparison?: ComparisonReport; warnings?: string[]; credentialId?: string }
   | ({ type: 'error' } & ApiProblem);
 
 export type ReportTab = 'overview' | 'panels' | 'methods' | 'reproduce' | 'prompt' | 'validate' | 'compare';

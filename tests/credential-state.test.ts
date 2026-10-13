@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { commitCredentialVersioned, normalizeCredentialSnapshotSelection, shouldApplyCredentialSnapshot } from '@/lib/client/credential-state';
+import { commitCredentialVersioned, isCredentialStorageReset, normalizeCredentialSnapshotSelection, shouldApplyCredentialSnapshot } from '@/lib/client/credential-state';
 import type { ModelCredential } from '@/lib/types';
 
 function credential(overrides: Partial<ModelCredential> = {}): ModelCredential {
@@ -64,6 +64,13 @@ describe('credential snapshot generation gate', () => {
   it('accepts only the current generation at the current or a newer revision', () => {
     expect(shouldApplyCredentialSnapshot(5, 5, 12, 12)).toBe(true);
     expect(shouldApplyCredentialSnapshot(5, 5, 13, 12)).toBe(true);
+  });
+
+  it('treats a current-generation load below the held revision as a storage reset', () => {
+    // Site data cleared while the tab was open: the vault restarts at revision 0.
+    expect(isCredentialStorageReset(5, 5, 0, 3)).toBe(true);
+    expect(isCredentialStorageReset(4, 5, 0, 3)).toBe(false);
+    expect(isCredentialStorageReset(5, 5, 3, 3)).toBe(false);
   });
 });
 

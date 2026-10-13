@@ -7,14 +7,39 @@ export class ApiRequestError extends Error {
   }
 }
 
-async function boundedResponseText(response: Response, maxBytes: number) {
+// Cancellation must reach callers unchanged: they test for AbortError or an
+// aborted signal to stay silent.
+function isAbort(error: unknown, signal?: AbortSignal | null) {
+  return Boolean(signal?.aborted) || (error instanceof DOMException && error.name === 'AbortError');
+}
+
+/** fetch() for this app's own /api routes, with a localized error when the local server is unreachable. */
+export async function fetchLocal(url: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (error) {
+    if (isAbort(error, init.signal)) throw error;
+    throw new ApiRequestError({ code: 'LOCAL_SERVER_UNREACHABLE', message: '无法连接本机 AI4Figure 服务（可能已停止或正在重启），请确认服务运行后重试。', retryable: true });
+  }
+}
+
+async function readLocal(reader: ReadableStreamDefaultReader<Uint8Array>, signal: AbortSignal | null | undefined, requestId: string | undefined) {
+  try {
+    return await reader.read();
+  } catch (error) {
+    if (isAbort(error, signal)) throw error;
+    throw new ApiRequestError({ code: 'LOCAL_STREAM_INTERRUPTED', message: '与本机 AI4Figure 服务的连接已中断，未收到完整结果。请确认服务仍在运行后再试。', requestId, retryable: true });
+  }
+}
+
+async function boundedResponseText(response: Response, maxBytes: number, signal?: AbortSignal | null) {
   if (!response.body) return '';
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let text = '';
   let bytes = 0;
   while (true) {
-    const { done, value } = await reader.read();
+    const { done, value } = await readLocal(reader, signal, response.headers.get('x-request-id') || undefined);
     if (done) break;
     bytes += value.byteLength;
     if (bytes > maxBytes) {
@@ -26,11 +51,11 @@ async function boundedResponseText(response: Response, maxBytes: number) {
   return text + decoder.decode();
 }
 
-async function safeProblem(response: Response): Promise<ApiProblem> {
+async function safeProblem(response: Response, signal?: AbortSignal | null): Promise<ApiProblem> {
   const requestId = response.headers.get('x-request-id') || undefined;
   let text = '';
   try {
-    text = await boundedResponseText(response, 64_000);
+    text = await boundedResponseText(response, 64_000, signal);
   } catch (error) {
     if (error instanceof ApiRequestError) return { ...error.problem, requestId };
     return { code: `HTTP_${response.status}`, message: `服务返回 HTTP ${response.status}，且错误正文无法读取。`, requestId };
@@ -50,12 +75,12 @@ async function safeProblem(response: Response): Promise<ApiProblem> {
 }
 
 export async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
-  const response = await fetch(url, init);
-  if (!response.ok) throw new ApiRequestError(await safeProblem(response), response.status);
+  const response = await fetchLocal(url, init);
+  if (!response.ok) throw new ApiRequestError(await safeProblem(response, init.signal), response.status);
   const contentType = response.headers.get('content-type') || '';
   if (!contentType.includes('json')) throw new ApiRequestError({ code: 'RESPONSE_TYPE_INVALID', message: '服务返回了非 JSON 响应。', requestId: response.headers.get('x-request-id') || undefined }, response.status);
   try {
-    return JSON.parse(await boundedResponseText(response, 256_000)) as T;
+    return JSON.parse(await boundedResponseText(response, 256_000, init.signal)) as T;
   } catch (error) {
     if (error instanceof ApiRequestError) throw error;
     throw new ApiRequestError({ code: 'RESPONSE_JSON_INVALID', message: '服务返回了不完整的 JSON。', requestId: response.headers.get('x-request-id') || undefined }, response.status);
@@ -90,7 +115,7 @@ export async function consumeAnalysisStream(
   onEvent: (event: AnalysisStreamEvent) => void,
   signal: AbortSignal,
 ) {
-  if (!response.ok) throw new ApiRequestError(await safeProblem(response), response.status);
+  if (!response.ok) throw new ApiRequestError(await safeProblem(response, signal), response.status);
   if (!response.body || !(response.headers.get('content-type') || '').includes('application/x-ndjson')) {
     throw new ApiRequestError({ code: 'STREAM_UNAVAILABLE', message: '服务没有返回可读取的进度流。', requestId: response.headers.get('x-request-id') || undefined }, response.status);
   }
@@ -120,7 +145,7 @@ export async function consumeAnalysisStream(
   try {
     while (true) {
       if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
-      const { done, value } = await reader.read();
+      const { done, value } = await readLocal(reader, signal, expectedRequestId || undefined);
       if (done) break;
       receivedBytes += value.byteLength;
       if (receivedBytes > 2_000_000) {

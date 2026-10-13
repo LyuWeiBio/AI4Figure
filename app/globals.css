@@ -7,6 +7,8 @@
   --surface-subtle: #fafbf9;
   --ink: #202522;
   --muted: #68716b;
+  /* --muted on --surface-muted is 4.43:1; this keeps small text there above 4.5:1. */
+  --muted-strong: #5d665f;
   --line: #d7ddd8;
   --line-strong: #b9c1bb;
   --accent: #315d4f;
@@ -284,6 +286,11 @@ h1 {
   cursor: pointer;
 }
 
+/* The dropzone clips overflow, so draw the focus ring inside the button. */
+.dropzone-button:focus-visible {
+  outline-offset: -4px;
+}
+
 .upload-glyph {
   width: 42px;
   height: 42px;
@@ -310,7 +317,7 @@ h1 {
 
 .dropzone-button em {
   margin-top: 20px;
-  color: #818a84;
+  color: var(--muted);
   font-size: var(--text-meta);
   font-style: normal;
 }
@@ -448,7 +455,7 @@ textarea:focus,
 
 textarea::placeholder,
 input::placeholder {
-  color: #949b96;
+  color: #6e7570;
 }
 
 .textarea-wrap > span {
@@ -514,7 +521,7 @@ input::placeholder {
   border: 0;
   border-radius: 3px;
   background: transparent;
-  color: var(--muted);
+  color: var(--muted-strong);
   font-size: var(--text-small);
   cursor: pointer;
 }
@@ -1205,6 +1212,13 @@ body:has(.settings-dialog[open]) {
   width: 16px;
   height: 16px;
   margin-top: 2px;
+}
+
+/* .credential-form input removes the outline, and a checkbox paints no
+   border or soft shadow, so restore the ring for keyboard focus. */
+.credential-form .remember-key > input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .credential-form .remember-key strong,
@@ -2042,7 +2056,7 @@ body:has(.settings-dialog[open]) {
   padding: 8px 10px;
   border-bottom: 1px solid var(--line-strong);
   background: var(--surface-muted);
-  color: var(--muted);
+  color: var(--muted-strong);
   font-size: var(--text-meta);
   font-weight: 700;
 }
