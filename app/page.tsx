@@ -1,5 +1,4 @@
 'use client';
-/* eslint-disable @next/next/no-img-element -- previews are user-supplied blob/data URLs */
 
 import { ChangeEvent, DragEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { API_KEY_CHARACTER_MESSAGE, API_KEY_PATTERN, DEFAULT_MAX_OUTPUT_TOKENS } from '@/lib/credential-limits';
