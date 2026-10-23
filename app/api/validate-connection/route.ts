@@ -11,6 +11,8 @@ import {
   isAllowedHost,
   MemoryRateLimiter,
   problemResponse,
+  publicDeploymentMisconfigured,
+  PUBLIC_DEPLOYMENT_MISCONFIGURED_MESSAGE,
   readLimitedJson,
   RequestAbortedError,
   RequestBodyTooLargeError,
@@ -20,6 +22,9 @@ import {
 export const dynamic = 'force-dynamic';
 
 const MAX_REQUEST_BYTES = 24_000;
+// Same split as /api/analyze: admission bounds raw traffic, the validation
+// limit only counts well-formed credentials.
+const admissionLimiter = new MemoryRateLimiter(10 * 60 * 1_000, 120);
 const limiter = new MemoryRateLimiter(10 * 60 * 1_000, 20);
 const inFlight = new InFlightGate(4);
 const bodyInFlight = new InFlightGate(8);
@@ -37,6 +42,10 @@ export async function POST(request: Request) {
     context.dispose();
     return problemResponse({ code: 'HOST_NOT_ALLOWED', message: '不接受来自未授权主机的模型验证。公开部署请在 SITE_ORIGIN 中配置站点地址。', requestId: context.id }, 403);
   }
+  if (publicDeploymentMisconfigured()) {
+    context.dispose();
+    return problemResponse({ code: 'PUBLIC_DEPLOYMENT_MISCONFIGURED', message: PUBLIC_DEPLOYMENT_MISCONFIGURED_MESSAGE, requestId: context.id }, 503);
+  }
   const contentType = request.headers.get('content-type') || '';
   if (contentType.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
     context.dispose();
@@ -52,13 +61,14 @@ export async function POST(request: Request) {
     context.dispose();
     return problemResponse({ code: 'CROSS_SITE_BLOCKED', message: '不接受跨站模型验证。', requestId: context.id }, 403);
   }
-  const retryAfter = limiter.consume(clientId(request));
-  if (retryAfter !== null) {
+  const client = clientId(request);
+  const admissionRetryAfter = admissionLimiter.consume(client);
+  if (admissionRetryAfter !== null) {
     context.dispose();
     return problemResponse(
-      { code: 'RATE_LIMITED', message: '验证过于频繁，请稍后重试。', requestId: context.id, retryable: true },
+      { code: 'RATE_LIMITED', message: '请求过于频繁，请稍后重试。', requestId: context.id, retryable: true },
       429,
-      { 'Retry-After': String(retryAfter) },
+      { 'Retry-After': String(admissionRetryAfter) },
     );
   }
   let credential: ReturnType<typeof parseCredential>;
@@ -86,6 +96,16 @@ export async function POST(request: Request) {
   bodyRelease();
   bodyContext.dispose();
 
+  const retryAfter = limiter.consume(client);
+  if (retryAfter !== null) {
+    context.dispose();
+    return problemResponse(
+      { code: 'RATE_LIMITED', message: '验证过于频繁，请稍后重试。', requestId: context.id, retryable: true },
+      429,
+      { 'Retry-After': String(retryAfter) },
+    );
+  }
+
   const release = inFlight.tryAcquire();
   if (!release) {
     context.dispose();
@@ -108,7 +128,7 @@ export async function POST(request: Request) {
         // Use the same cap as a real first-pass analysis. The probe normally
         // emits only a tiny JSON object, but the configured limit itself must
         // be accepted or connection validation would be a false positive.
-        maxOutputTokens: Math.min(8_000, credential.maxOutputTokens),
+        maxOutputTokens: credential.maxOutputTokens,
         // Match the first-pass analysis contract. Some compatible gateways
         // accept low detail but reject high, which would otherwise make a
         // successful probe a false positive.

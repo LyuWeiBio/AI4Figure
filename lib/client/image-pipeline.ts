@@ -174,9 +174,15 @@ export async function inspectFigure(file: File, signal?: AbortSignal) {
     : { ...size, orientation };
 }
 
-function canvasBlob(canvas: HTMLCanvasElement, quality: number) {
-  return new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
+function canvasBlob(canvas: HTMLCanvasElement, type: 'image/png' | 'image/jpeg', quality?: number) {
+  return new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, type, quality));
 }
+
+// Scientific figures are mostly flat color, thin lines and small text, where
+// JPEG ringing can blur exactly the details the model is asked to read. Keep a
+// PNG lossless when the re-encoded image fits the upload budget, and fall
+// back to JPEG only when it does not.
+const JPEG_QUALITIES = [0.9, 0.84, 0.78, 0.7];
 
 export async function prepareFigure(file: File, signal?: AbortSignal): Promise<PreparedFigure> {
   const inspected = await inspectFigure(file, signal);
@@ -221,8 +227,12 @@ export async function prepareFigure(file: File, signal?: AbortSignal): Promise<P
       context.fillStyle = '#ffffff';
       context.fillRect(0, 0, width, height);
       context.drawImage(bitmap, 0, 0, width, height);
-      for (const quality of [0.9, 0.84, 0.78, 0.7]) {
-        const blob = await canvasBlob(canvas, quality);
+      const attempts: Array<{ type: 'image/png' | 'image/jpeg'; quality?: number }> = [
+        ...(file.type === 'image/png' ? [{ type: 'image/png' as const }] : []),
+        ...JPEG_QUALITIES.map((quality) => ({ type: 'image/jpeg' as const, quality })),
+      ];
+      for (const attempt of attempts) {
+        const blob = await canvasBlob(canvas, attempt.type, attempt.quality);
         throwIfAborted(signal);
         if (!blob) throw new Error('图片重编码失败。');
         if (blob.size <= TARGET_BYTES) {

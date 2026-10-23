@@ -42,6 +42,19 @@ function reviewSection(review: NonNullable<FigureReport['review']>) {
   return `## 多模型复核\n\n${continued(review.synthesis_note)}${counts}\n\n${models}${warnings}\n\n`;
 }
 
+function provenanceLines(meta: FigureReport['meta']) {
+  const lines = [
+    meta.stage ? `- 分析阶段：${meta.stage === 'synthesis' ? '多模型综合' : '独立分析'}` : '',
+    meta.prompt_version ? `- 提示词版本：\`${meta.prompt_version}\`` : '',
+    meta.reasoning_effort ? `- 推理参数：${meta.reasoning_effort}` : '',
+    meta.max_output_tokens ? `- 输出上限：${meta.max_output_tokens} tokens（上下文预算 ${meta.context_tokens ?? '未知'}）` : '',
+    meta.structured_mode ? `- 结构化输出：${meta.structured_mode}` : '',
+    meta.image_sha256 ? `- 图片 SHA-256（发送给模型的数据）：\`${meta.image_sha256}\`` : '',
+    meta.legend_sha256 ? `- Legend SHA-256：\`${meta.legend_sha256}\`（发送 ${meta.legend_characters_sent ?? '?'} / ${meta.legend_characters ?? '?'} 字）` : '',
+  ].filter(Boolean);
+  return lines.length ? `\n${lines.join('\n')}` : '';
+}
+
 /** The whole report as Markdown; backs both 复制完整分析 and 导出 Markdown. */
 export function reportToMarkdown(report: FigureReport) {
   const panels = report.panels.map((panel) => `### Panel ${panel.id} · ${panel.chart_type}\n\n${panel.purpose}\n\n- 可见元素：${continued(panel.visible_elements.join('；'))}\n- 视觉编码：${continued(panel.encodings.join('；'))}\n- 输入数据：${continued(panel.input_data.join('；'))}\n- 主要发现：${continued(panel.finding)}\n- 科学解读：${continued(panel.interpretation)}\n- 方法：${continued(panel.methods.join('；'))}\n- 证据：${panel.source_tags.join(' / ')}；证据充分度：${panel.confidence}`).join('\n\n');
@@ -62,9 +75,9 @@ export function reportToMarkdown(report: FigureReport) {
 > ${report.overview.summary.replace(/\r?\n/g, '\n> ')}
 
 - 分析模型：${report.meta.provider} / ${report.meta.model}
-- 生成时间：${report.meta.generated_at}
+- 生成时间：${report.meta.generated_at}${provenanceLines(report.meta)}
 
-${report.review ? reviewSection(report.review) : ''}## Figure 概览
+${report.meta.notices?.length ? `## 输入提示\n\n${bullets(report.meta.notices)}\n\n` : ''}${report.review ? reviewSection(report.review) : ''}## Figure 概览
 
 - 类型：${report.overview.figure_type}
 - 面板：${report.overview.panels_detected}
@@ -144,6 +157,8 @@ ${promptBlock}
 
 ### 使用说明
 ${bullets(recommendedPrompt.usage_notes)}
+
+> **注意：**以下代码由模型生成，未经审查：可能含错误或被图片、legend 中的文字诱导出的恶意语句。运行前请逐行审阅，并在隔离环境中执行。
 
 ## Python 框架
 

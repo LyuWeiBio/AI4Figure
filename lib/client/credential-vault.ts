@@ -1,6 +1,6 @@
 import type { CredentialProfile, CredentialSecret, ModelCredential } from '../types';
 import { resolveProviderEndpoint } from '../provider-config';
-import { MAX_MODEL_CREDENTIALS, MAX_MODEL_CREDENTIALS_PER_PERSISTENCE } from '../credential-limits';
+import { DEFAULT_MAX_OUTPUT_TOKENS, MAX_MODEL_CREDENTIALS, MAX_MODEL_CREDENTIALS_PER_PERSISTENCE } from '../credential-limits';
 
 const SESSION_PROFILES_KEY = 'ai4figure-credential-profiles-v2';
 const SESSION_SECRETS_KEY = 'ai4figure-credential-secrets-v2';
@@ -239,7 +239,7 @@ function validCredentials(value: unknown, persistence: ModelCredential['secretPe
       && Number(credential.maxOutputTokens) <= 131_072
       && Number(credential.maxOutputTokens) + 16_000 < contextTokens
       ? Number(credential.maxOutputTokens)
-      : Math.min(8_000, contextTokens - 16_001);
+      : Math.min(DEFAULT_MAX_OUTPUT_TOKENS, contextTokens - 16_001);
     const effort = credential.reasoningEffort;
     const reasoningEffort: ModelCredential['reasoningEffort'] = effort === 'minimal' || effort === 'low' || effort === 'medium' || effort === 'high' || effort === 'xhigh' || effort === 'max' ? effort : 'default';
     const now = new Date().toISOString();

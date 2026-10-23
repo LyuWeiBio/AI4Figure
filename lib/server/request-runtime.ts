@@ -235,8 +235,23 @@ export class AsyncInFlightGate {
   }
 }
 
+export function trustsClientIpHeader() {
+  return process.env.TRUST_CF_CONNECTING_IP === 'true';
+}
+
+// Without a trusted client address every caller shares one rate-limit bucket.
+// That is the intended single-user behavior on loopback, but on a public
+// origin one client could lock every other user out, so the API refuses to
+// run there until the operator confirms a trusted CF-Connecting-IP.
+export function publicDeploymentMisconfigured() {
+  const hostname = configuredSiteHostname();
+  return Boolean(hostname) && !LOOPBACK_HOSTNAMES.has(hostname!) && !trustsClientIpHeader();
+}
+
+export const PUBLIC_DEPLOYMENT_MISCONFIGURED_MESSAGE = '公开部署（SITE_ORIGIN 为非本机地址）必须在 Cloudflare 后设置 TRUST_CF_CONNECTING_IP=true，以便按客户端限流；当前配置下拒绝模型调用。';
+
 export function clientId(request: Request) {
-  if (process.env.TRUST_CF_CONNECTING_IP !== 'true') return 'local-anonymous';
+  if (!trustsClientIpHeader()) return 'local-anonymous';
   const value = request.headers.get('cf-connecting-ip')?.trim() || '';
   const ipv4 = value.split('.');
   const isIpv4 = ipv4.length === 4 && ipv4.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255);

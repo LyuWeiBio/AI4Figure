@@ -21,18 +21,18 @@
   "dependencies": {
     "@cf-wasm/photon": "0.4.0",
     "@cloudflare/vite-plugin": "1.63.1",
-    "@next/env": "16.3.8",
+    "@next/env": "16.4.2",
     "@openai/sites-vite-plugin": "^0.2.0",
     "@tailwindcss/postcss": "4.3.3",
     "@vitejs/plugin-react": "6.1.1",
     "@vitejs/plugin-rsc": "0.5.34",
-    "next": "16.3.8",
+    "next": "16.4.2",
     "react": "19.2.8",
     "react-dom": "19.2.8",
     "react-server-dom-webpack": "19.2.8",
     "tailwindcss": "4.3.3",
     "vinext": "1.0.0-beta.8",
-    "vite": "8.2.2",
+    "vite": "8.3.5",
     "wrangler": "4.149.0",
     "zod": "4.5.2"
   },
@@ -42,10 +42,10 @@
     "@types/react": "19.2.18",
     "@types/react-dom": "19.2.5",
     "eslint": "9.39.4",
-    "eslint-config-next": "16.3.8",
+    "eslint-config-next": "16.4.2",
     "fake-indexeddb": "^6.2.4",
     "typescript": "5.9.3",
-    "vitest": "4.1.11"
+    "vitest": "4.1.12"
   },
   "type": "module"
 }

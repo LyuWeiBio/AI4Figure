@@ -5,6 +5,7 @@ const provider = z.enum(['openai', 'anthropic', 'gemini', 'kimi', 'compatible'])
 const confidence = z.enum(['高', '中', '低']);
 const phase = z.enum(['queued', 'preparing', 'analyzing', 'synthesizing', 'finalizing']);
 const requestId = z.string().min(8).max(80);
+const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
 const dataImage = z.string().max(6_500_000).refine((value) => /^data:image\/(?:png|jpeg|webp);base64,/.test(value), '图片存储格式无效');
 
 export const connectionResultSchema = z.object({
@@ -28,6 +29,17 @@ export const figureReportSchema = figureModelOutputSchema.extend({
     provider,
     model: z.string().trim().min(1).max(160),
     generated_at: z.string().min(1).max(80),
+    notices: z.array(z.string().trim().min(1).max(4_000)).max(12).optional(),
+    stage: z.enum(['independent', 'synthesis']).optional(),
+    prompt_version: z.string().regex(/^sha256:[0-9a-f]{16}$/).optional(),
+    reasoning_effort: z.enum(['default', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']).optional(),
+    context_tokens: z.number().int().positive().max(10_000_000).optional(),
+    max_output_tokens: z.number().int().positive().max(10_000_000).optional(),
+    structured_mode: z.enum(['native-schema', 'json-object']).optional(),
+    image_sha256: sha256.optional(),
+    legend_sha256: sha256.optional(),
+    legend_characters: z.number().int().nonnegative().max(10_000_000).optional(),
+    legend_characters_sent: z.number().int().nonnegative().max(10_000_000).optional(),
   }).strict(),
   review: z.object({
     mode: z.literal('multi-model'),
