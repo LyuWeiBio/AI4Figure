@@ -23,8 +23,8 @@ describe('local production configuration', () => {
     expect(csp).not.toMatch(/connect-src[^;]*(?:ws:|wss:)/);
   });
 
-  it('pins the Workers compatibility date in source', () => {
+  it('no longer configures the Cloudflare Workers runtime', () => {
     const viteConfig = readFileSync(new URL('../vite.config.ts', import.meta.url), 'utf8');
-    expect(viteConfig).toContain("compatibility_date: '2026-08-28'");
+    expect(viteConfig).not.toContain('@cloudflare/vite-plugin');
   });
 });
