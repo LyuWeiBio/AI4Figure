@@ -91,4 +91,35 @@ describe('Markdown export', () => {
     expect(markdown).not.toContain('多模型复核');
     expect(markdown).not.toContain('undefined');
   });
+
+  it('marks generated code as unreviewed and records input notices and provenance', () => {
+    const traced = reportToMarkdown({
+      ...report,
+      meta: {
+        ...report.meta,
+        notices: ['legend-notice-sentinel'],
+        stage: 'independent',
+        prompt_version: 'sha256:0123456789abcdef',
+        reasoning_effort: 'high',
+        context_tokens: 128_000,
+        max_output_tokens: 32_000,
+        structured_mode: 'native-schema',
+        image_sha256: 'a'.repeat(64),
+        legend_sha256: 'b'.repeat(64),
+        legend_characters: 20,
+        legend_characters_sent: 10,
+      },
+    });
+    expect(traced).toMatch(/未经审查[\s\S]*## Python 框架/);
+    expect(traced).toContain('## 输入提示\n\n- legend-notice-sentinel');
+    expect(traced).toContain('sha256:0123456789abcdef');
+    expect(traced).toContain('a'.repeat(64));
+    expect(traced).toContain('发送 10 / 20 字');
+    expect(traced).toContain('输出上限：32000 tokens');
+    // Reports saved before provenance existed render without placeholders.
+    const legacy = reportToMarkdown(report);
+    expect(legacy).not.toContain('提示词版本');
+    expect(legacy).not.toContain('输入提示');
+    expect(legacy).toContain('未经审查');
+  });
 });

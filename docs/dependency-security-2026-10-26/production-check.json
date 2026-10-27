@@ -1,0 +1,102 @@
+[
+  {
+    "label": "production-npm-ci",
+    "command": [
+      "npm",
+      "ci",
+      "--omit=dev"
+    ],
+    "started_at_utc": "2026-10-26T01:53:49.422727+00:00",
+    "duration_seconds": 6.295,
+    "exit_code": 0,
+    "expected_exit_code": 0
+  },
+  {
+    "label": "production-audit",
+    "command": [
+      "npm",
+      "audit",
+      "--omit=dev",
+      "--json"
+    ],
+    "started_at_utc": "2026-10-26T01:53:55.717513+00:00",
+    "duration_seconds": 0.466,
+    "exit_code": 0,
+    "expected_exit_code": 0
+  },
+  {
+    "label": "production-npm-ls",
+    "command": [
+      "npm",
+      "ls",
+      "--omit=dev",
+      "--all",
+      "--json"
+    ],
+    "started_at_utc": "2026-10-26T01:53:56.183428+00:00",
+    "duration_seconds": 0.315,
+    "exit_code": 0,
+    "expected_exit_code": 0
+  },
+  {
+    "label": "production-build",
+    "command": [
+      "npm",
+      "run",
+      "build"
+    ],
+    "started_at_utc": "2026-10-26T01:53:56.498710+00:00",
+    "duration_seconds": 4.037,
+    "exit_code": 0,
+    "expected_exit_code": 0
+  },
+  {
+    "label": "production-smoke",
+    "command": [
+      "npm",
+      "start",
+      "--",
+      "--port",
+      "49463"
+    ],
+    "checks": {
+      "homepage": 200,
+      "csp_present": true,
+      "html_bytes": 12990,
+      "static_image": 200,
+      "/api/analyze": 400,
+      "/api/validate-connection": 400,
+      "foreign_host": 403,
+      "trace_method": 405
+    },
+    "passed": true
+  },
+  {
+    "label": "production-public-origin-refusal",
+    "command": [
+      "npm",
+      "start",
+      "--",
+      "--port",
+      "49463"
+    ],
+    "started_at_utc": "2026-10-26T01:54:01.396450+00:00",
+    "duration_seconds": 0.318,
+    "exit_code": 1,
+    "expected_exit_code": 1
+  },
+  {
+    "label": "production-stale-adapter-refusal",
+    "command": [
+      "npm",
+      "start",
+      "--",
+      "--port",
+      "49463"
+    ],
+    "started_at_utc": "2026-10-26T01:54:01.714761+00:00",
+    "duration_seconds": 0.365,
+    "exit_code": 1,
+    "expected_exit_code": 1
+  }
+]

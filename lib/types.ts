@@ -41,8 +41,22 @@ export type FigurePanel = {
   confidence: Confidence;
 };
 
+// Optional so reports saved before provenance was recorded stay readable.
+export type FigureReportProvenance = {
+  stage: 'independent' | 'synthesis';
+  prompt_version: string;
+  reasoning_effort: ReasoningEffort;
+  context_tokens: number;
+  max_output_tokens: number;
+  structured_mode: 'native-schema' | 'json-object';
+  image_sha256: string;
+  legend_sha256: string;
+  legend_characters: number;
+  legend_characters_sent: number;
+};
+
 export type FigureReport = {
-  meta: { provider: ProviderId; model: string; generated_at: string };
+  meta: { provider: ProviderId; model: string; generated_at: string; notices?: string[] } & Partial<FigureReportProvenance>;
   review?: {
     mode: 'multi-model';
     models: Array<{ provider: ProviderId; model: string; confidence: Confidence; core_message: string }>;

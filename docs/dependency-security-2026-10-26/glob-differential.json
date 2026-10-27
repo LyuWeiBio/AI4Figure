@@ -1,0 +1,170 @@
+{
+  "baseline": "fast-glob@3.3.3",
+  "adapter": "@ai4figure/dynamic-import-glob@1.0.0",
+  "passed": 34,
+  "cases": [
+    {
+      "patterns": "./src/*.{js,ts}",
+      "matched": 11
+    },
+    {
+      "patterns": "./src/nested/**/*.js",
+      "matched": 2
+    },
+    {
+      "patterns": [
+        "./src/*.{js,ts}",
+        "!**/*.d.ts"
+      ],
+      "matched": 10
+    },
+    {
+      "patterns": [
+        "!**/*.d.ts",
+        "./src/*.{js,ts}"
+      ],
+      "matched": 10
+    },
+    {
+      "patterns": [
+        "./src/a.js",
+        "./src/a.js"
+      ],
+      "matched": 1
+    },
+    {
+      "patterns": "./src/nested",
+      "matched": 0
+    },
+    {
+      "patterns": "./src/.hidden.js",
+      "matched": 1
+    },
+    {
+      "patterns": "./src/.hidden-dir/*.js",
+      "matched": 1
+    },
+    {
+      "patterns": "./src/linked/**/*.js",
+      "matched": 2
+    },
+    {
+      "patterns": "./src/broken.js",
+      "matched": 0
+    },
+    {
+      "patterns": "./src/missing*.js",
+      "matched": 0
+    },
+    {
+      "patterns": "./src/literal\\{brace\\}.js",
+      "matched": 1
+    },
+    {
+      "patterns": "./src/literal\\(paren\\).js",
+      "matched": 1
+    },
+    {
+      "patterns": "./src/{a,b}.{js,ts}",
+      "matched": 2
+    },
+    {
+      "patterns": "./src/[ab].{js,ts}",
+      "matched": 2
+    },
+    {
+      "patterns": [],
+      "matched": 0
+    },
+    {
+      "patterns": [
+        "!**/*.js"
+      ],
+      "matched": 0
+    },
+    {
+      "patterns": "src/*.{mjs,js,ts}",
+      "matched": 11
+    },
+    {
+      "patterns": "./src/**/*.js",
+      "matched": 13
+    },
+    {
+      "patterns": [
+        "./src/*.js",
+        "./src/*/index.js"
+      ],
+      "matched": 11
+    },
+    {
+      "patterns": "/workspace/scratch/4ed0e462418d/tmp/ai4figure-glob-differential-FKbFaX/sibling/*.js",
+      "matched": 1
+    },
+    {
+      "patterns": "../sibling/*.js",
+      "matched": 1,
+      "exactLexicalPaths": true
+    },
+    {
+      "patterns": "../src/../sibling/*.js",
+      "matched": 1,
+      "exactLexicalPaths": true
+    },
+    {
+      "patterns": "./a.js",
+      "matched": 1,
+      "exactLexicalPaths": true
+    },
+    {
+      "patterns": "./literal\\!dir/*.js",
+      "matched": 1,
+      "exactLexicalPaths": true
+    },
+    {
+      "patterns": "./literal\\(dir/*.js",
+      "matched": 1,
+      "exactLexicalPaths": true
+    },
+    {
+      "patterns": "./literal\\)dir/*.js",
+      "matched": 1,
+      "exactLexicalPaths": true
+    },
+    {
+      "patterns": "./literal\\*dir/*.js",
+      "matched": 1,
+      "exactLexicalPaths": true
+    },
+    {
+      "patterns": "./literal\\?dir/*.js",
+      "matched": 1,
+      "exactLexicalPaths": true
+    },
+    {
+      "patterns": "./literal\\[dir/*.js",
+      "matched": 1,
+      "exactLexicalPaths": true
+    },
+    {
+      "patterns": "./literal\\]dir/*.js",
+      "matched": 1,
+      "exactLexicalPaths": true
+    },
+    {
+      "patterns": "./literal\\{dir/*.js",
+      "matched": 1,
+      "exactLexicalPaths": true
+    },
+    {
+      "patterns": "./literal\\}dir/*.js",
+      "matched": 1,
+      "exactLexicalPaths": true
+    },
+    {
+      "patterns": "./literal\\|dir/*.js",
+      "matched": 1,
+      "exactLexicalPaths": true
+    }
+  ]
+}

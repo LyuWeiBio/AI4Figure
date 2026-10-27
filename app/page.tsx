@@ -1,8 +1,7 @@
 'use client';
-/* eslint-disable @next/next/no-img-element -- previews are user-supplied blob/data URLs */
 
 import { ChangeEvent, DragEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useRef, useState } from 'react';
-import { API_KEY_CHARACTER_MESSAGE, API_KEY_PATTERN } from '@/lib/credential-limits';
+import { API_KEY_CHARACTER_MESSAGE, API_KEY_PATTERN, DEFAULT_MAX_OUTPUT_TOKENS } from '@/lib/credential-limits';
 import { PROVIDERS, resolveProviderEndpoint } from '@/lib/provider-config';
 import { ApiRequestError, consumeAnalysisStream, fetchLocal, requestConnectionValidation } from '@/lib/client/api';
 import { reportToMarkdown } from '@/lib/client/report-markdown';
@@ -151,7 +150,7 @@ function CredentialSettings({
   const [apiKey, setApiKey] = useState('');
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('medium');
   const [contextTokens, setContextTokens] = useState('128000');
-  const [maxOutputTokens, setMaxOutputTokens] = useState('8000');
+  const [maxOutputTokens, setMaxOutputTokens] = useState(String(DEFAULT_MAX_OUTPUT_TOKENS));
   const [rememberKey, setRememberKey] = useState(false);
   const [showKey, setShowKey] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -188,7 +187,7 @@ function CredentialSettings({
     setModel(PROVIDERS[next].defaultModel);
     setReasoningEffort(next === 'kimi' ? 'high' : 'medium');
     setContextTokens(next === 'kimi' ? '1048576' : '128000');
-    setMaxOutputTokens('8000');
+    setMaxOutputTokens(String(DEFAULT_MAX_OUTPUT_TOKENS));
     setEndpoint(PROVIDERS[next].defaultEndpoint);
     setApiKey('');
     setShowKey(false);
@@ -357,7 +356,7 @@ function CredentialSettings({
     setRememberKey(false);
     setReasoningEffort('medium');
     setContextTokens('128000');
-    setMaxOutputTokens('8000');
+    setMaxOutputTokens(String(DEFAULT_MAX_OUTPUT_TOKENS));
     setValidatedSignature('');
     setLastVerification(null);
     setMessage(null);
@@ -436,7 +435,7 @@ function CredentialSettings({
             <div className="form-row three advanced-controls">
               <label><span>推理参数</span><select value={reasoningEffort} onChange={(event) => { setReasoningEffort(event.target.value as ReasoningEffort); invalidateVerification(); }}>{REASONING_OPTIONS.map((option) => <option value={option.value} key={option.value}>{option.label}</option>)}</select></label>
               <label><span>上下文预算</span><input type="number" min="32768" max="2000000" step="1" value={contextTokens} onChange={(event) => { setContextTokens(event.target.value); invalidateVerification(); }} /><small>tokens；用于裁剪图注与复核材料，不能突破模型自身窗口。</small></label>
-              <label><span>最大输出</span><input type="number" min="2048" max="131072" step="1" value={maxOutputTokens} onChange={(event) => { setMaxOutputTokens(event.target.value); invalidateVerification(); }} /><small>首轮实际最多使用 8,000 tokens，避免超长等待和截断。</small></label>
+              <label><span>最大输出</span><input type="number" min="2048" max="131072" step="1" value={maxOutputTokens} onChange={(event) => { setMaxOutputTokens(event.target.value); invalidateVerification(); }} /><small>tokens；分析与综合按此上限请求，需不超过模型自身输出上限（验证时按此值实测）。偏小会截断报告，偏大可能延长等待。</small></label>
             </div>
             <p className="control-note">{provider === 'kimi' ? 'K3 的 minimal/low 会映射为 low，medium/high 映射为 high，xhigh/max 映射为 max。k3 最高 1,048,576 tokens 取决于会员档位；k3-256k 固定为 262,144。' : '思考强度会转换为各提供商的原生参数（OpenAI 与兼容协议的 Max 按 XHigh 发送）；若所选模型不支持该等级，连通性验证会返回明确错误。'}</p>
             <label><span>API Key</span><div className="key-field"><input type={showKey ? 'text' : 'password'} autoComplete="new-password" spellCheck={false} value={apiKey} onChange={(event) => { setApiKey(event.target.value); invalidateVerification(); }} placeholder={`${PROVIDERS[provider].keyPrefix}••••••••••••••••`} required /><button type="button" onClick={() => setShowKey((value) => !value)}>{showKey ? '隐藏' : '显示'}</button></div><small>验证会识别一张随机小图并校验 JSON，可能计入少量额度。服务端不持久保存 Key。</small></label>
@@ -999,6 +998,7 @@ function ReportWorkspace({ workspace, credentials, defaultCredentialId, credenti
         <div className="report-content" id={`report-panel-${tab}`} role="tabpanel" aria-labelledby={`report-tab-${tab}`} tabIndex={0}>
           {report.review && <section className="review-summary"><div><span>多模型复核</span><h2>{report.review.models.length} 个模型的结果摘要</h2><p>{report.review.synthesis_note}</p></div><div className="review-model-pills">{report.review.models.map((model, index) => <span key={index}><i className={`provider-dot provider-${model.provider}`} />{model.model}<ConfidenceBadge value={model.confidence} /></span>)}</div></section>}
           {report.review?.warnings?.length ? <section className="review-warnings" role="status"><strong>复核提示</strong><BulletList items={report.review.warnings} tone="caution" /></section> : null}
+          {report.meta.notices?.length ? <section className="review-warnings input-notices" role="status"><strong>输入提示</strong><BulletList items={report.meta.notices} tone="caution" /></section> : null}
           {tab === 'overview' && (
             <>
               <section className="core-message"><span>图示主要结论</span><p>{report.overview.core_message}</p><ConfidenceBadge value={report.overview.overall_confidence} /></section>
@@ -1026,7 +1026,7 @@ function ReportWorkspace({ workspace, credentials, defaultCredentialId, credenti
               <section className="prompt-entry-card"><div><span>复现 Prompt</span><h2>已整理可复制的复现任务说明</h2><p>发送前请补齐占位字段，并核对真实数据与统计单位。</p></div><button type="button" onClick={() => goToTab('prompt')}>查看 Prompt</button></section>
               <section className="report-section"><div className="section-kicker">复现流程</div><div className="section-title-row"><h2>复现步骤</h2><div className="tag-cloud">{report.reproduction.toolchain.map((tool, index) => <span key={index}>{tool}</span>)}</div></div><div className="workflow-list">{report.reproduction.workflow_steps.map((step, index) => <div key={`${step.title}-${index}`}><span>{String(index + 1).padStart(2, '0')}</span><div><h3>{step.title}</h3><p>{step.detail}</p><small>输出：{step.output}</small></div></div>)}</div></section>
               <section className="report-section"><div className="section-kicker">参数建议</div><h2>关键参数与合理范围</h2><div className="parameter-table"><div className="parameter-head"><span>参数</span><span>推荐值 / 范围</span><span>对图形的影响</span><span>依据</span></div>{report.reproduction.parameters.map((parameter, index) => <div className="parameter-row" key={`${parameter.name}-${index}`}><strong>{parameter.name}</strong><span><b>{parameter.recommended}</b><small>{parameter.range}</small></span><p>{parameter.impact}</p><span><SourceChip value={parameter.source} /><ConfidenceBadge value={parameter.confidence} /></span></div>)}</div></section>
-              <section className="report-section code-section"><div className="code-header"><div><div className="section-kicker">代码框架</div><h2>Python / R 代码框架</h2></div><div><button className={codeLanguage === 'python' ? 'active' : ''} type="button" aria-pressed={codeLanguage === 'python'} onClick={() => setCodeLanguage('python')}>Python</button><button className={codeLanguage === 'r' ? 'active' : ''} type="button" aria-pressed={codeLanguage === 'r'} onClick={() => setCodeLanguage('r')}>R</button><button type="button" onClick={copyCode} aria-live="polite">{codeCopyState}</button></div></div><pre><code>{codeLanguage === 'python' ? report.reproduction.python_code : report.reproduction.r_code}</code></pre><p className="export-spec"><strong>导出规格</strong>{report.reproduction.export_spec}</p></section>
+              <section className="report-section code-section"><div className="code-header"><div><div className="section-kicker">代码框架</div><h2>Python / R 代码框架</h2></div><div><button className={codeLanguage === 'python' ? 'active' : ''} type="button" aria-pressed={codeLanguage === 'python'} onClick={() => setCodeLanguage('python')}>Python</button><button className={codeLanguage === 'r' ? 'active' : ''} type="button" aria-pressed={codeLanguage === 'r'} onClick={() => setCodeLanguage('r')}>R</button><button type="button" onClick={copyCode} aria-live="polite">{codeCopyState}</button></div></div><p className="untrusted-code-note" role="note"><strong>未经审查的模型生成代码</strong>可能含错误或被图片、legend 中的文字诱导出的恶意语句；运行前请逐行审阅，并在隔离环境中执行。</p><pre><code>{codeLanguage === 'python' ? report.reproduction.python_code : report.reproduction.r_code}</code></pre><p className="export-spec"><strong>导出规格</strong>{report.reproduction.export_spec}</p></section>
               <section className="report-section"><div className="section-kicker">准备清单</div><h2>最小复现清单</h2><div className="checklist">{[...new Set(report.minimum_checklist)].map((item) => <label key={item}><input type="checkbox" checked={workspace.checkedItems.includes(item)} onChange={(event) => updateWorkspace({ checkedItems: event.target.checked ? [...new Set([...workspace.checkedItems, item])] : workspace.checkedItems.filter((entry) => entry !== item) })} /><span>{item}</span></label>)}</div></section>
             </>
           )}

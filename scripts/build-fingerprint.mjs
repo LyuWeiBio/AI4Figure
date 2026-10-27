@@ -10,7 +10,6 @@ const sourceInputs = [
   'app',
   'lib',
   'public',
-  '.openai/hosting.json',
   'proxy.ts',
   'next.config.ts',
   'vite.config.ts',

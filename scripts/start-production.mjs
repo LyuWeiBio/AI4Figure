@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { acquireDistributionLock, distributionLockPort } from './distribution-lock.mjs';
 import { projectRoot } from './build-fingerprint.mjs';
 import { loadProductionEnvironment } from './production-environment.mjs';
+import { publicDeploymentProblem } from './public-deployment.mjs';
 
 const parentGuard = monitorParentLifecycle(() => {
   console.error('服务启动进程已结束；正在停止本地生产服务。');
@@ -89,6 +90,8 @@ async function run() {
     loadProductionEnvironment(projectRoot);
     const options = startOptions();
     if (!options) return;
+    const deploymentProblem = publicDeploymentProblem();
+    if (deploymentProblem) throw new Error(deploymentProblem);
     const leasePort = distributionLockPort(projectRoot);
     if (options.port === leasePort) {
       throw new Error(`端口 ${leasePort} 保留给本项目的本地 dist 互斥租约，请为站点选择其他端口。`);

@@ -1,0 +1,29 @@
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options.
+sites-project@0.1.0 /workspace/scratch/4ed0e462418d/AI4Figure
+├─┬ eslint-plugin-react-hooks@7.1.1
+│ ├─┬ zod-validation-error@4.0.2
+│ │ └── zod@4.6.6 deduped
+│ └── zod@4.6.6 deduped
+├─┬ fast-glob@npm:@ai4figure/dynamic-import-glob@1.0.0 -> ./scripts/dynamic-import-glob
+│ └── tinyglobby@0.2.17
+├─┬ react-server-dom-webpack@19.2.8
+│ └─┬ webpack@5.109.2
+│   └─┬ schema-utils@4.3.3
+│     ├─┬ ajv-formats@2.1.1
+│     │ └─┬ ajv@8.20.0
+│     │   └── fast-uri@3.1.9 deduped
+│     └─┬ ajv@8.20.0
+│       └── fast-uri@3.1.9
+├─┬ typescript-eslint@8.67.0
+│ └─┬ @typescript-eslint/typescript-estree@8.67.0
+│   └── tinyglobby@0.2.17 deduped
+├─┬ vinext@1.0.0-beta.8
+│ └─┬ vite-plugin-commonjs@0.10.4
+│   └─┬ vite-plugin-dynamic-import@1.6.0 overridden
+│     └── fast-glob@npm:@ai4figure/dynamic-import-glob@1.0.0 deduped -> ./scripts/dynamic-import-glob
+├─┬ vite@8.3.5
+│ └── tinyglobby@0.2.17 deduped
+├─┬ vitest@4.1.12
+│ └── tinyglobby@0.2.17 deduped
+└── zod@4.6.6
+

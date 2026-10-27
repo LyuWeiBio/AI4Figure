@@ -1551,6 +1551,19 @@ body:has(.settings-dialog[open]) {
   font-size: var(--text-small);
 }
 
+.untrusted-code-note {
+  margin: 0 0 12px;
+  padding: 10px 14px;
+  border: 1px solid #e1c98e;
+  border-radius: 5px;
+  background: #fffaf0;
+  font-size: var(--text-small);
+}
+
+.untrusted-code-note > strong {
+  margin-right: 8px;
+}
+
 .review-summary > div:first-child > span {
   color: var(--accent);
   font-size: var(--text-meta);

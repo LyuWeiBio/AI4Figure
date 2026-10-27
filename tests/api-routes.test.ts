@@ -359,3 +359,152 @@ describe('analysis route orchestration', () => {
     expect(responses.map((response) => response.status)).toEqual(Array(7).fill(499));
   });
 });
+
+describe('analysis token budget and provenance', () => {
+  function successfulFetch(bodies: Array<Record<string, unknown>>) {
+    return vi.fn((_url: string | URL | Request, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return Promise.resolve(new Response(JSON.stringify({ status: 'completed', output_text: JSON.stringify(rawFigureReport), output: [] }), { status: 200 }));
+    });
+  }
+
+  async function completeEvent(response: Response) {
+    const events = (await response.text()).trim().split('\n').map((line) => JSON.parse(line) as AnalysisStreamEvent);
+    const complete = events.find((event) => event.type === 'complete');
+    expect(analysisStreamEventSchema.safeParse(complete).success).toBe(true);
+    if (complete?.type !== 'complete' || !complete.report) throw new Error('missing report');
+    return complete.report;
+  }
+
+  it('requests the configured output limit and reports a truncated legend instead of dropping it silently', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal('fetch', successfulFetch(bodies));
+    const response = await analyze(jsonRequest('/api/analyze', {
+      credentials: [{ ...requestCredential('gpt-budget'), contextTokens: 40_000, maxOutputTokens: 12_000 }],
+      legend: '中'.repeat(20_000),
+      image: `data:image/png;base64,${tinyPngBase64}`,
+    }));
+    expect(response.status).toBe(200);
+    const report = await completeEvent(response);
+    expect(bodies[0]).toMatchObject({ max_output_tokens: 12_000 });
+    const prompt = JSON.stringify(bodies[0].input);
+    expect(prompt).toContain('中'.repeat(12_000));
+    expect(prompt).not.toContain('中'.repeat(12_001));
+    expect(report.meta.notices).toHaveLength(1);
+    expect(report.meta.notices?.[0]).toMatch(/20,000.*12,000/);
+    expect(report.meta).toMatchObject({ legend_characters: 20_000, legend_characters_sent: 12_000, max_output_tokens: 12_000, context_tokens: 40_000 });
+  });
+
+  it('sends a long ASCII legend whole when its estimated tokens fit', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal('fetch', successfulFetch(bodies));
+    const legend = 'a'.repeat(30_000);
+    const response = await analyze(jsonRequest('/api/analyze', {
+      credentials: [{ ...requestCredential('gpt-ascii'), contextTokens: 40_000, maxOutputTokens: 12_000 }],
+      legend,
+      image: `data:image/png;base64,${tinyPngBase64}`,
+    }));
+    const report = await completeEvent(response);
+    expect(JSON.stringify(bodies[0].input)).toContain(legend);
+    expect(report.meta.notices).toBeUndefined();
+  });
+
+  it('records prompt version, image hash and reasoning settings in the report', async () => {
+    vi.stubGlobal('fetch', successfulFetch([]));
+    const { createHash } = await import('node:crypto');
+    const response = await analyze(jsonRequest('/api/analyze', {
+      credentials: [{ ...requestCredential('gpt-provenance'), reasoningEffort: 'high' }],
+      legend: 'legend',
+      image: `data:image/png;base64,${tinyPngBase64}`,
+    }));
+    const report = await completeEvent(response);
+    expect(report.meta).toMatchObject({
+      stage: 'independent',
+      reasoning_effort: 'high',
+      structured_mode: 'native-schema',
+      image_sha256: createHash('sha256').update(tinyPngBase64).digest('hex'),
+      legend_sha256: createHash('sha256').update('legend').digest('hex'),
+    });
+    expect(report.meta.prompt_version).toMatch(/^sha256:[0-9a-f]{16}$/);
+  });
+});
+
+describe('per-client rate limiting', () => {
+  function requestFrom(ip: string, path: string, body: unknown) {
+    return new Request(`http://local.test${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'sec-fetch-site': 'same-origin', 'cf-connecting-ip': ip },
+      body: JSON.stringify(body),
+    });
+  }
+
+  function probeFetch() {
+    vi.spyOn(visionProbe, 'createVisionProbes').mockReturnValue(FIXED_PROBES);
+    vi.stubGlobal('fetch', vi.fn((_url: string | URL | Request, init?: RequestInit) => Promise.resolve(new Response(JSON.stringify({
+      status: 'completed',
+      output_text: JSON.stringify(probeAnswerFromRequest(init)),
+      output: [],
+    }), { status: 200 }))));
+  }
+
+  it('counts only validated requests against the limit, per trusted client IP', async () => {
+    probeFetch();
+    const ip = '192.0.2.10';
+    for (let index = 0; index < 25; index += 1) {
+      expect((await validateConnection(requestFrom(ip, '/api/validate-connection', {}))).status).toBe(400);
+    }
+    for (let index = 0; index < 20; index += 1) {
+      expect((await validateConnection(requestFrom(ip, '/api/validate-connection', requestCredential()))).status).toBe(200);
+    }
+    const limited = await validateConnection(requestFrom(ip, '/api/validate-connection', requestCredential()));
+    expect(limited.status).toBe(429);
+    await expect(limited.json()).resolves.toMatchObject({ code: 'RATE_LIMITED' });
+    expect(limited.headers.get('retry-after')).toMatch(/^\d+$/);
+    // Another client keeps its own budget.
+    expect((await validateConnection(requestFrom('192.0.2.11', '/api/validate-connection', requestCredential()))).status).toBe(200);
+  });
+
+  it('does not let rejected analysis requests use up the paid-analysis budget', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const ip = '192.0.2.20';
+    for (let index = 0; index < 15; index += 1) {
+      const response = await analyze(requestFrom(ip, '/api/analyze', { task: 'unknown', credentials: [requestCredential()], image: `data:image/png;base64,${tinyPngBase64}` }));
+      expect(response.status).toBe(400);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('bounds raw request volume per client before reading the body', async () => {
+    const ip = '192.0.2.30';
+    const statuses: number[] = [];
+    for (let index = 0; index < 121; index += 1) statuses.push((await validateConnection(requestFrom(ip, '/api/validate-connection', {}))).status);
+    expect(statuses.slice(0, 120).every((status) => status === 400)).toBe(true);
+    expect(statuses[120]).toBe(429);
+  });
+});
+
+describe('public deployment guard', () => {
+  it('refuses model calls on a public origin without a trusted client IP', async () => {
+    vi.stubEnv('SITE_ORIGIN', 'https://figure.example.org');
+    vi.stubEnv('TRUST_CF_CONNECTING_IP', 'false');
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    for (const [handler, path] of [[analyze, '/api/analyze'], [validateConnection, '/api/validate-connection']] as const) {
+      const response = await handler(jsonRequest(path, requestCredential()));
+      expect(response.status).toBe(503);
+      await expect(response.json()).resolves.toMatchObject({ code: 'PUBLIC_DEPLOYMENT_MISCONFIGURED' });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps local use unchanged without SITE_ORIGIN or a trusted client IP', async () => {
+    vi.stubEnv('TRUST_CF_CONNECTING_IP', 'false');
+    for (const origin of ['', 'http://localhost:3000', 'http://127.0.0.1:3000']) {
+      vi.stubEnv('SITE_ORIGIN', origin);
+      const response = await validateConnection(jsonRequest('/api/validate-connection', {}));
+      expect(response.status).toBe(400);
+      await expect(response.json()).resolves.toMatchObject({ code: 'VALIDATION_FAILED' });
+    }
+  });
+});

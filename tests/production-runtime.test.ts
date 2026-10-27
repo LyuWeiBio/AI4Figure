@@ -60,6 +60,19 @@ describe('local production runtime', () => {
     expect(JSON.parse(result.stdout)).toEqual({ layer: 'production-local', exported: 'process' });
   });
 
+  it('refuses to start a public origin without a trusted client IP and leaves local use alone', async () => {
+    const moduleUrl = pathToFileURL(join(process.cwd(), 'scripts', 'public-deployment.mjs')).href;
+    const { publicDeploymentProblem } = await import(moduleUrl) as { publicDeploymentProblem: (env: Record<string, string | undefined>) => string | null };
+    expect(publicDeploymentProblem({})).toBeNull();
+    expect(publicDeploymentProblem({ SITE_ORIGIN: '' })).toBeNull();
+    expect(publicDeploymentProblem({ SITE_ORIGIN: 'http://localhost:3000' })).toBeNull();
+    expect(publicDeploymentProblem({ SITE_ORIGIN: 'http://[::1]:3000' })).toBeNull();
+    expect(publicDeploymentProblem({ SITE_ORIGIN: 'https://figure.example.org' })).toMatch(/TRUST_CF_CONNECTING_IP=true/);
+    expect(publicDeploymentProblem({ SITE_ORIGIN: 'https://figure.example.org', TRUST_CF_CONNECTING_IP: 'false' })).toMatch(/服务未启动/);
+    expect(publicDeploymentProblem({ SITE_ORIGIN: 'https://figure.example.org', TRUST_CF_CONNECTING_IP: 'true' })).toBeNull();
+    expect(publicDeploymentProblem({ SITE_ORIGIN: 'not a url' })).toMatch(/有效的 URL/);
+  });
+
   it('detects loss of an ancestor even while the direct parent remains alive', async () => {
     const projectRoot = root();
     const marker = join(projectRoot, 'parent-lost');

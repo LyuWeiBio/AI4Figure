@@ -1,4 +1,4 @@
-import { API_KEY_CHARACTER_MESSAGE, API_KEY_PATTERN } from '../credential-limits';
+import { API_KEY_CHARACTER_MESSAGE, API_KEY_PATTERN, DEFAULT_MAX_OUTPUT_TOKENS } from '../credential-limits';
 import { resolveProviderEndpoint } from '../provider-config';
 import type { ProviderId, ReasoningEffort } from '../types';
 import type { ProviderCredential } from './provider-client';
@@ -36,7 +36,7 @@ export function parseCredential(value: unknown, index = 0): ProviderCredential {
   // misleading network error.
   if (!API_KEY_PATTERN.test(apiKey)) throw new Error(API_KEY_CHARACTER_MESSAGE);
   const contextTokens = entry.contextTokens === undefined ? 128_000 : Number(entry.contextTokens);
-  const maxOutputTokens = entry.maxOutputTokens === undefined ? 8_000 : Number(entry.maxOutputTokens);
+  const maxOutputTokens = entry.maxOutputTokens === undefined ? Math.min(DEFAULT_MAX_OUTPUT_TOKENS, contextTokens - CONTEXT_SAFETY_TOKENS - 1) : Number(entry.maxOutputTokens);
   if (!Number.isInteger(contextTokens) || contextTokens < MIN_CONTEXT_TOKENS || contextTokens > 2_000_000) throw new Error(`上下文预算至少需要 ${MIN_CONTEXT_TOKENS.toLocaleString()} tokens。`);
   if (!Number.isInteger(maxOutputTokens) || maxOutputTokens < 2_048 || maxOutputTokens > 131_072 || maxOutputTokens + CONTEXT_SAFETY_TOKENS >= contextTokens) {
     throw new Error(`最大输出 tokens 需给系统提示、图片和输入至少预留 ${CONTEXT_SAFETY_TOKENS.toLocaleString()} tokens。`);

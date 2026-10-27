@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { inspectFigure, prepareFigure } from '@/lib/client/image-pipeline';
+import { tinyPngBase64 } from './fixtures';
 
 function rotatedJpegFile() {
   const bytes = new Uint8Array(53);
@@ -103,6 +104,51 @@ describe('client image preparation', () => {
       resizeQuality: 'high',
     }));
     expect(close).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a PNG lossless when it fits the upload budget and falls back to JPEG otherwise', async () => {
+    const pngFile = () => new File([Buffer.from(tinyPngBase64, 'base64')], 'figure.png', { type: 'image/png' });
+    const run = async (pngBytes: number) => {
+      const types: string[] = [];
+      const canvas = {
+        width: 0,
+        height: 0,
+        getContext: vi.fn().mockReturnValue({ fillStyle: '', fillRect: vi.fn(), drawImage: vi.fn() }),
+        toBlob: (callback: BlobCallback, type?: string) => {
+          types.push(type || '');
+          callback(type === 'image/png' ? new Blob([new Uint8Array(pngBytes)], { type }) : new Blob(['small'], { type: 'image/jpeg' }));
+        },
+      };
+      vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 48, height: 48, close: vi.fn() }));
+      vi.stubGlobal('document', { createElement: vi.fn().mockReturnValue(canvas) });
+      vi.stubGlobal('FileReader', FakeFileReader);
+      const result = await prepareFigure(pngFile());
+      return { types, result };
+    };
+    const lossless = await run(1_000);
+    expect(lossless.types).toEqual(['image/png']);
+    expect(lossless.result.bytes).toBe(1_000);
+    const oversized = await run(4_600_000);
+    expect(oversized.types).toEqual(['image/png', 'image/jpeg']);
+    expect(oversized.result.bytes).toBe(5);
+  });
+
+  it('still encodes JPEG input as JPEG', async () => {
+    const types: string[] = [];
+    const canvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn().mockReturnValue({ fillStyle: '', fillRect: vi.fn(), drawImage: vi.fn() }),
+      toBlob: (callback: BlobCallback, type?: string) => {
+        types.push(type || '');
+        callback(new Blob(['small'], { type: 'image/jpeg' }));
+      },
+    };
+    vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 50, height: 100, close: vi.fn() }));
+    vi.stubGlobal('document', { createElement: vi.fn().mockReturnValue(canvas) });
+    vi.stubGlobal('FileReader', FakeFileReader);
+    await prepareFigure(rotatedJpegFile());
+    expect(types).toEqual(['image/jpeg']);
   });
 
   it('does not continue into canvas work after preprocessing is cancelled', async () => {
