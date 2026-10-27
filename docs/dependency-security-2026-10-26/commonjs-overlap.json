@@ -1,0 +1,27 @@
+{
+  "result": "Identical preexisting duplicate-binding failure with legacy fast-glob and the replacement adapter",
+  "note": "Legacy matcher baseline is preserved installed dependencies; unrelated Zod in that tree was already 4.6.6. This proof concerns only commonjs/dynamic-import/glob.",
+  "source": "export const local = name => require(\"./modules/\" + name); export const alias = name => require(\"@modules/\" + name);",
+  "rows": [
+    {
+      "label": "legacy matcher baseline",
+      "matcherPath": "/workspace/scratch/4ed0e462418d/baseline-legacy/node_modules/vite-plugin-dynamic-import/node_modules/fast-glob/out/index.js",
+      "matcherName": "fast-glob",
+      "matcherVersion": "3.3.3",
+      "commonjs": "0.10.4",
+      "dynamicImport": "1.6.0",
+      "parseError": "Identifier '__dynamic_require2import__1__0' has already been declared (1:135)",
+      "transformed": "/* [vite-plugin-commonjs] import-require2import-S */ import * as __dynamic_require2import__1__0 from './modules/alpha.js'; import * as __dynamic_require2import__1__0 from './modules/alpha.js'; /* [vite-plugin-commonjs] import-require2import-E */export const local = name => __matchRequireRuntime0__(\"./modules/\" + name); export const alias = name => __matchRequireRuntime1__(\"@modules/\" + name);\nfunction __matchRequireRuntime0__(path) {\n  switch(path) {\n    case './modules/alpha':\n    case './modules/alpha.js':\n      return __dynamic_require2import__1__0;\n    default: throw new Error(\"Cann't found module: \" + path);\n  }\n}\nfunction __matchRequireRuntime1__(path) {\n  switch(path) {\n    case '@modules/alpha':\n    case '@modules/alpha.js':\n      return __dynamic_require2import__1__0;\n    default: throw new Error(\"Cann't found module: \" + path);\n  }\n}"
+    },
+    {
+      "label": "replacement",
+      "matcherPath": "/workspace/scratch/4ed0e462418d/AI4Figure/scripts/dynamic-import-glob/index.cjs",
+      "matcherName": "@ai4figure/dynamic-import-glob",
+      "matcherVersion": "1.0.0",
+      "commonjs": "0.10.4",
+      "dynamicImport": "1.6.0",
+      "parseError": "Identifier '__dynamic_require2import__1__0' has already been declared (1:135)",
+      "transformed": "/* [vite-plugin-commonjs] import-require2import-S */ import * as __dynamic_require2import__1__0 from './modules/alpha.js'; import * as __dynamic_require2import__1__0 from './modules/alpha.js'; /* [vite-plugin-commonjs] import-require2import-E */export const local = name => __matchRequireRuntime0__(\"./modules/\" + name); export const alias = name => __matchRequireRuntime1__(\"@modules/\" + name);\nfunction __matchRequireRuntime0__(path) {\n  switch(path) {\n    case './modules/alpha':\n    case './modules/alpha.js':\n      return __dynamic_require2import__1__0;\n    default: throw new Error(\"Cann't found module: \" + path);\n  }\n}\nfunction __matchRequireRuntime1__(path) {\n  switch(path) {\n    case '@modules/alpha':\n    case '@modules/alpha.js':\n      return __dynamic_require2import__1__0;\n    default: throw new Error(\"Cann't found module: \" + path);\n  }\n}"
+    }
+  ]
+}

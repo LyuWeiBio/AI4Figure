@@ -1,0 +1,57 @@
+{
+  "date": "2026-10-26",
+  "baseline_commit": "b70dcf3e27f117f18f744c202f7610a58890b220",
+  "baseline_tree": "dca60400b7da75c1622a1e9d6aff615f952960f6",
+  "node": "22.23.2",
+  "npm": "11.21.1",
+  "platform": "linux-x86_64",
+  "full_check": {
+    "command": [
+      "npm",
+      "run",
+      "check"
+    ],
+    "cwd": "/workspace/scratch/4ed0e462418d/AI4Figure",
+    "started_at_utc": "2026-10-26T01:53:10.359125+00:00",
+    "duration_seconds": 26.517,
+    "exit_code": 0,
+    "node": "v22.23.2",
+    "npm": "11.21.1",
+    "node_path_removed": true
+  },
+  "production_build_manifest": {
+    "version": 2,
+    "source": {
+      "algorithm": "sha256",
+      "digest": "33ec1861e883ab46123c8bf75eea6ca6d240c952cc0b22afe78387a0a8deb0ed",
+      "files": 47
+    },
+    "dist": {
+      "algorithm": "sha256",
+      "digest": "18824a04c4de814cee06009fc0dbcbfcce434363a95592f7a11608e279483f76",
+      "files": 56
+    }
+  },
+  "code_sha256": {
+    "package.json": "026023889f7e762f6f4a9ba7e86ae4e753f9e462ebe9659fbbd2f92642d355b7",
+    "package-lock.json": "cd1a291db9ef77dc16935d6dcf444c8492292007099f762fede946dfbbc650a8",
+    "scripts/dynamic-import-glob/index.cjs": "166f9ebf4f706e8dd4dbd520509faa463d0e378426c68ed828e46a101b4dcd71",
+    "scripts/dynamic-import-glob/package.json": "bf1ac982479210fb52fe9efce37510329b164cee7fc75cb64fd3f4c23c4c9271",
+    "scripts/dynamic-import-glob/README.md": "403373904e07dbf5f15936d9ac548b9dc55b1a7dccac97a293b6a612a86f8342",
+    "tests/glob-compat.test.ts": "4f536b47d72438b125f8b67bf279faa3677a7292e8757eec937b2b28fc5a2289",
+    "tests/dynamic-import-glob.test.ts": "76ac80a19043c4bd7ec40ab5debad667a1395f5400d1f761a8a27e399d8fa1d3",
+    "tests/dependency-security.test.ts": "eaf03102dbe6ee3e84951cca32670c8e7cc1d2589609bef51d54b900278ed13c"
+  },
+  "evidence_sha256": {
+    "audit-before.json": "cda22c0488f0e06e5459d094b1d967f8979daee601d369911d91405a1646483a",
+    "audit-after.json": "2f85d4ac9e1189ee4b59d4f2967b87d090cb9d545cc1a8f3f391263a4725344c",
+    "npm-ci.txt": "60a993ae1b562b80c3cf7a2e4a8add8f3cc0a3e847337a5e50e0278106c82b80",
+    "npm-check.txt": "7926b17a2090724e3544c40f608146dc8669185f18e2e29e3bd2b74bc9d29691",
+    "production-check.json": "f32cd0949445642de28da3c604fe6af4fe9cb684380b739ab9812e546b67dea3",
+    "production-build.txt": "8d9ae27b526ad89b6cf61fd4cd3d255e115270d687a391389bf569a59e8823b8",
+    "dependency-resolution.txt": "dd6ee922f8e1717826db6eeab23cce4956b21eb034d7aa750bd5353b60f7d69e",
+    "glob-differential.json": "a51ed0057e191e1d080b7de238c6bb9a72a72b7e39755056d1f7c21b4d642dff",
+    "commonjs-overlap.json": "789fc047242220df74eb7a4afdc800d320100dc06d95074b5a1dbbe96bae62f9",
+    "lockfile-changes.json": "57f64403e8395020a4540a004f3ff0aefddec04025706ca39a2d4a89b8081c57"
+  }
+}

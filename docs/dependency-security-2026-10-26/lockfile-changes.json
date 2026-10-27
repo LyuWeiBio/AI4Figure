@@ -1,0 +1,37 @@
+{
+  "removed": [
+    "node_modules/@nodelib/fs.scandir",
+    "node_modules/@nodelib/fs.stat",
+    "node_modules/@nodelib/fs.walk",
+    "node_modules/braces",
+    "node_modules/fastq",
+    "node_modules/fill-range",
+    "node_modules/is-number",
+    "node_modules/merge2",
+    "node_modules/micromatch",
+    "node_modules/picomatch",
+    "node_modules/queue-microtask",
+    "node_modules/reusify",
+    "node_modules/run-parallel",
+    "node_modules/to-regex-range",
+    "node_modules/vite-plugin-dynamic-import/node_modules/fast-glob",
+    "node_modules/vite-plugin-dynamic-import/node_modules/glob-parent"
+  ],
+  "changed": [
+    {
+      "path": "node_modules/fast-uri",
+      "old": "3.1.8",
+      "new": "3.1.9"
+    },
+    {
+      "path": "node_modules/zod",
+      "old": "4.5.2",
+      "new": "4.6.6"
+    },
+    {
+      "path": "scripts/dynamic-import-glob",
+      "new": "1.0.0"
+    }
+  ],
+  "lock_sha256": "cd1a291db9ef77dc16935d6dcf444c8492292007099f762fede946dfbbc650a8"
+}
