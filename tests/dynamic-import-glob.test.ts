@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,7 +25,9 @@ const entrySource = [
 ].join('\n');
 
 function fixture(source = entrySource) {
-  const root = mkdtempSync(join(tmpdir(), 'ai4figure-dynamic-import-'));
+  // Vite resolves symlinks by default. Use the same physical root for aliases,
+  // entry paths and transform observation (macOS /var is /private/var).
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ai4figure-dynamic-import-')));
   temporaryRoots.push(root);
   const files: Record<string, string> = {
     'package.json': JSON.stringify({ private: true, type: 'module' }),
