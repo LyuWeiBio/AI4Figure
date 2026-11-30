@@ -233,7 +233,7 @@ describe('strict model output validation', () => {
 
   it('rejects missing and extra keys instead of fabricating defaults', () => {
     expect(() => parseModelOutput(figureModelOutputSchema, {})).toThrow(/结构校验/);
-    expect(() => parseModelOutput(figureModelOutputSchema, { ...rawFigureReport, unexpected: true })).toThrow(/结构校验/);
+    expect(() => parseModelOutput(figureModelOutputSchema, { ...rawFigureReport, unexpected: true })).toThrow(/结构校验：root 含有未声明的字段$/);
   });
 
   it('rejects structurally complete but empty scientific reports', () => {
@@ -300,5 +300,11 @@ describe('credential bounds', () => {
 
   it('rejects model IDs containing control or query characters', () => {
     expect(() => parseCredential({ ...base, model: 'model?leak=true' })).toThrow(/模型 ID/);
+  });
+
+  it('accepts the longest model ID intact and rejects a longer ID instead of changing it', () => {
+    const model = 'a'.repeat(160);
+    expect(parseCredential({ ...base, model }).model).toBe(model);
+    expect(() => parseCredential({ ...base, model: model + 'b' })).toThrow(/模型 ID.*160/);
   });
 });

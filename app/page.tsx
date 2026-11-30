@@ -5,7 +5,8 @@ import { API_KEY_CHARACTER_MESSAGE, API_KEY_PATTERN, DEFAULT_MAX_OUTPUT_TOKENS }
 import { PROVIDERS, resolveProviderEndpoint } from '@/lib/provider-config';
 import { ApiRequestError, consumeAnalysisStream, fetchLocal, requestConnectionValidation } from '@/lib/client/api';
 import { reportToMarkdown } from '@/lib/client/report-markdown';
-import { commitCredentialVersioned, isCredentialStorageReset, normalizeCredentialSnapshotSelection, shouldApplyCredentialSnapshot, type CommitResult } from '@/lib/client/credential-state';
+import { PanelCodeCheck } from './panel-code-check';
+import { commitCredentialVersioned, isCredentialStorageReset, normalizeCredentialSnapshotSelection, sharesCredentialOrigin, shouldApplyCredentialSnapshot, type CommitResult } from '@/lib/client/credential-state';
 import {
   CREDENTIAL_VAULT_BROADCAST_CHANNEL,
   CREDENTIAL_VAULT_LEGACY_V1_KEY,
@@ -60,6 +61,17 @@ type WorkspaceConflictState = {
 // a report this tab produces later goes through the normal conflict prompt.
 const CREDENTIAL_STORAGE_RESET_MESSAGE = '浏览器中的本站存储已被重置（例如清除了站点数据）；本页已停用之前的密钥，并改用当前存储中的模型配置。';
 const DEFERRED_REMOTE_WORKSPACE_MESSAGE = '另一个标签页已保存新的分析报告；为保留当前输入与进行中的分析，本页暂未切换。生成本页报告时会请你选择保留哪一份，或刷新后查看。';
+
+function downloadTextFile(content: string, filename: string, type = 'text/plain;charset=utf-8') {
+  const url = URL.createObjectURL(new Blob([content], { type }));
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+}
 
 function confidenceClass(value: Confidence) {
   return value === '高' ? 'confidence-high' : value === '低' ? 'confidence-low' : 'confidence-mid';
@@ -182,6 +194,7 @@ function CredentialSettings({
   };
 
   const changeProvider = (next: ProviderId) => {
+    if (next === provider) return;
     setProvider(next);
     setLabel(PROVIDERS[next].label);
     setModel(PROVIDERS[next].defaultModel);
@@ -201,6 +214,16 @@ function CredentialSettings({
     setValidatedSignature('');
     setLastVerification(null);
     setMessage(null);
+  };
+
+  const changeEndpoint = (next: string) => {
+    if (!sharesCredentialOrigin(endpoint, next)) {
+      setApiKey('');
+      setShowKey(false);
+      setRememberKey(false);
+    }
+    setEndpoint(next);
+    invalidateVerification();
   };
 
   const buildDraft = (): CredentialDraft => {
@@ -431,7 +454,7 @@ function CredentialSettings({
               <label><span>配置名称</span><input value={label} onChange={(event) => setLabel(event.target.value)} placeholder="例如 Kimi Coding" maxLength={60} required /></label>
               <label><span>模型 ID</span><input value={model} list={provider === 'kimi' ? 'kimi-coding-models' : undefined} onChange={(event) => { setModel(event.target.value); invalidateVerification(); }} placeholder={provider === 'kimi' ? '例如 k3' : '例如 gpt-5.4'} required /><datalist id="kimi-coding-models"><option value="k3" /><option value="k3-256k" /><option value="kimi-for-coding" /><option value="kimi-for-coding-highspeed" /></datalist><small>请求会原样使用此模型 ID。</small></label>
             </div>
-            <label><span>API Base URL</span><input type="url" value={endpoint} onChange={(event) => { setEndpoint(event.target.value); invalidateVerification(); }} placeholder="请输入提供商给你的 HTTPS Base URL" required /><small>{PROVIDERS[provider].endpointHint}。内置协议只允许对应官方域名；自定义网关请选“OpenAI 兼容协议”并通过本地环境变量显式放行。验证和分析时 Key 会发送到该地址。</small></label>
+            <label><span>API Base URL</span><input type="url" value={endpoint} onChange={(event) => changeEndpoint(event.target.value)} placeholder="请输入提供商给你的 HTTPS Base URL" required /><small>{PROVIDERS[provider].endpointHint}。内置协议只允许对应官方域名；自定义网关请选“OpenAI 兼容协议”并通过本地环境变量显式放行。验证和分析会把 Key 发送到该地址，更换域名后请重新填写 Key。</small></label>
             <div className="form-row three advanced-controls">
               <label><span>推理参数</span><select value={reasoningEffort} onChange={(event) => { setReasoningEffort(event.target.value as ReasoningEffort); invalidateVerification(); }}>{REASONING_OPTIONS.map((option) => <option value={option.value} key={option.value}>{option.label}</option>)}</select></label>
               <label><span>上下文预算</span><input type="number" min="32768" max="2000000" step="1" value={contextTokens} onChange={(event) => { setContextTokens(event.target.value); invalidateVerification(); }} /><small>tokens；用于裁剪图注与复核材料，不能突破模型自身窗口。</small></label>
@@ -587,6 +610,8 @@ function Intake({
       const prepared = await prepareFigure(figure, controller.signal);
       if (controller.signal.aborted || generationRef.current !== generation) return;
       if (!canUseCredentials()) throw new Error('模型配置正在重新核对，本次分析未发送。');
+      setPhase('queued');
+      setPhaseMessage('图片已处理，正在发送分析请求。');
       const response = await fetchLocal('/api/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Request-Id': requestId },
@@ -618,6 +643,7 @@ function Intake({
       if (controller.signal.aborted || (analysisError instanceof DOMException && analysisError.name === 'AbortError')) {
         if (generationRef.current === generation) setPhaseMessage('分析已取消。');
       } else if (generationRef.current === generation) {
+        setPhaseMessage('');
         const message = analysisError instanceof ApiRequestError && analysisError.problem.requestId
           ? `${analysisError.message}（请求 ${analysisError.problem.requestId.slice(0, 8)}）`
           : analysisError instanceof Error ? analysisError.message : '解析失败，请稍后重试。';
@@ -680,7 +706,7 @@ function Intake({
 
         <div className="evidence-key"><span><i className="dot visible" />截图可见</span><span><i className="dot explicit" />Legend 明示</span><span><i className="dot inferred" />模型推断</span><span><i className="dot pending" />待确认</span></div>
         {error && <div className="analysis-error" role="alert">{error}</div>}
-        <button className="analyze-button" type="button" disabled={!figure || !selectedCredential || selecting || analyzing || !credentialReady} onClick={analyze}><span>{analyzing ? `请求已发送，等待响应 · ${elapsedLabel}` : selecting ? '正在检查新 Figure' : !credentialReady ? '正在核对模型配置' : reviewMode ? '开始多模型分析' : '生成分析报告'}</span>{(analyzing || selecting) && <i className="spinner" />}</button>
+        <button className="analyze-button" type="button" disabled={!figure || !selectedCredential || selecting || analyzing || !credentialReady} onClick={analyze}><span>{analyzing ? `${phase === 'preparing' ? '正在准备分析' : '分析中'} · ${elapsedLabel}` : selecting ? '正在检查新 Figure' : !credentialReady ? '正在核对模型配置' : reviewMode ? '开始多模型分析' : '生成分析报告'}</span>{(analyzing || selecting) && <i className="spinner" />}</button>
         {analyzing && <button className="cancel-analysis" type="button" onClick={cancelAnalysis}>取消分析</button>}
         {(analyzing || phaseMessage) && <div className="analysis-stage" role="status" aria-live="polite"><strong>{phase === 'synthesizing' ? '综合阶段' : phase === 'finalizing' ? '整理阶段' : phase === 'analyzing' ? '模型分析' : '准备阶段'}</strong><span>{phaseMessage}</span></div>}
         {analyzing && <div className="progress-track" role="progressbar" aria-label="分析正在进行"><span /></div>}
@@ -835,8 +861,12 @@ function ReproductionReview({
       setPhaseMessage('');
       onChange({ ...latest, comparison: completed });
     } catch (compareError) {
+      if (generationRef.current !== generation) return;
       if (controller.signal.aborted) setPhaseMessage('图像对照已取消。');
-      else setError(compareError instanceof Error ? compareError.message : '图像对照失败，请稍后重试。');
+      else {
+        setPhaseMessage('');
+        setError(compareError instanceof Error ? compareError.message : '图像对照失败，请稍后重试。');
+      }
     } finally {
       if (requestRef.current === controller) requestRef.current = null;
       if (generationRef.current === generation) setLoading(false);
@@ -890,7 +920,7 @@ function ReportWorkspace({ workspace, credentials, defaultCredentialId, credenti
 
   const copyReport = async () => {
     try {
-      await navigator.clipboard.writeText(reportToMarkdown(report));
+      await navigator.clipboard.writeText(reportToMarkdown(report, workspace));
       setCopyState('已复制');
     } catch {
       setCopyState('复制失败');
@@ -899,15 +929,7 @@ function ReportWorkspace({ workspace, credentials, defaultCredentialId, credenti
   };
 
   const download = () => {
-    const blob = new Blob([reportToMarkdown(report)], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = `${report.overview.title.replace(/[\\/:*?"<>|]/g, '-').slice(0, 70) || 'figure-analysis'}.md`;
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+    downloadTextFile(reportToMarkdown(report, workspace), `${report.overview.title.replace(/[\\/:*?"<>|]/g, '-').slice(0, 70) || 'figure-analysis'}.md`, 'text/markdown;charset=utf-8');
   };
 
   const copyRecommendedPrompt = async () => {
@@ -938,15 +960,7 @@ function ReportWorkspace({ workspace, credentials, defaultCredentialId, credenti
       '使用说明：',
       ...prompt.usage_notes.map((item) => `- ${item}`),
     ].join('\n');
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = `${report.overview.title.replace(/[\\/:*?"<>|]/g, '-').slice(0, 60) || 'figure'}-reproduction-prompt.txt`;
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+    downloadTextFile(content, `${report.overview.title.replace(/[\\/:*?"<>|]/g, '-').slice(0, 60) || 'figure'}-reproduction-prompt.txt`);
   };
 
   const copyCode = async () => {
@@ -1026,7 +1040,20 @@ function ReportWorkspace({ workspace, credentials, defaultCredentialId, credenti
               <section className="prompt-entry-card"><div><span>复现 Prompt</span><h2>已整理可复制的复现任务说明</h2><p>发送前请补齐占位字段，并核对真实数据与统计单位。</p></div><button type="button" onClick={() => goToTab('prompt')}>查看 Prompt</button></section>
               <section className="report-section"><div className="section-kicker">复现流程</div><div className="section-title-row"><h2>复现步骤</h2><div className="tag-cloud">{report.reproduction.toolchain.map((tool, index) => <span key={index}>{tool}</span>)}</div></div><div className="workflow-list">{report.reproduction.workflow_steps.map((step, index) => <div key={`${step.title}-${index}`}><span>{String(index + 1).padStart(2, '0')}</span><div><h3>{step.title}</h3><p>{step.detail}</p><small>输出：{step.output}</small></div></div>)}</div></section>
               <section className="report-section"><div className="section-kicker">参数建议</div><h2>关键参数与合理范围</h2><div className="parameter-table"><div className="parameter-head"><span>参数</span><span>推荐值 / 范围</span><span>对图形的影响</span><span>依据</span></div>{report.reproduction.parameters.map((parameter, index) => <div className="parameter-row" key={`${parameter.name}-${index}`}><strong>{parameter.name}</strong><span><b>{parameter.recommended}</b><small>{parameter.range}</small></span><p>{parameter.impact}</p><span><SourceChip value={parameter.source} /><ConfidenceBadge value={parameter.confidence} /></span></div>)}</div></section>
-              <section className="report-section code-section"><div className="code-header"><div><div className="section-kicker">代码框架</div><h2>Python / R 代码框架</h2></div><div><button className={codeLanguage === 'python' ? 'active' : ''} type="button" aria-pressed={codeLanguage === 'python'} onClick={() => setCodeLanguage('python')}>Python</button><button className={codeLanguage === 'r' ? 'active' : ''} type="button" aria-pressed={codeLanguage === 'r'} onClick={() => setCodeLanguage('r')}>R</button><button type="button" onClick={copyCode} aria-live="polite">{codeCopyState}</button></div></div><p className="untrusted-code-note" role="note"><strong>未经审查的模型生成代码</strong>可能含错误或被图片、legend 中的文字诱导出的恶意语句；运行前请逐行审阅，并在隔离环境中执行。</p><pre><code>{codeLanguage === 'python' ? report.reproduction.python_code : report.reproduction.r_code}</code></pre><p className="export-spec"><strong>导出规格</strong>{report.reproduction.export_spec}</p></section>
+              <section className="report-section code-section">
+                <div className="code-header"><div><div className="section-kicker">代码框架</div><h2>Python / R 代码框架</h2></div><div>
+                  <button className={codeLanguage === 'python' ? 'active' : ''} type="button" aria-pressed={codeLanguage === 'python'} onClick={() => setCodeLanguage('python')}>Python</button>
+                  <button className={codeLanguage === 'r' ? 'active' : ''} type="button" aria-pressed={codeLanguage === 'r'} onClick={() => setCodeLanguage('r')}>R</button>
+                  <button type="button" onClick={copyCode} aria-live="polite">{codeCopyState}</button>
+                  <button type="button" onClick={() => codeLanguage === 'python'
+                    ? downloadTextFile(report.reproduction.python_code, 'figure-reproduction.py')
+                    : downloadTextFile(report.reproduction.r_code, 'figure-reproduction.R')}>下载脚本</button>
+                </div></div>
+                <PanelCodeCheck key={codeLanguage + report.meta.generated_at} report={report} language={codeLanguage} />
+                <p className="untrusted-code-note" role="note"><strong>未经审查的模型生成代码</strong>可能含错误或被图片、legend 中的文字诱导出的恶意语句；运行前请逐行审阅，并在隔离环境中执行。</p>
+                <pre><code>{codeLanguage === 'python' ? report.reproduction.python_code : report.reproduction.r_code}</code></pre>
+                <p className="export-spec"><strong>导出规格</strong>{report.reproduction.export_spec}</p>
+              </section>
               <section className="report-section"><div className="section-kicker">准备清单</div><h2>最小复现清单</h2><div className="checklist">{[...new Set(report.minimum_checklist)].map((item) => <label key={item}><input type="checkbox" checked={workspace.checkedItems.includes(item)} onChange={(event) => updateWorkspace({ checkedItems: event.target.checked ? [...new Set([...workspace.checkedItems, item])] : workspace.checkedItems.filter((entry) => entry !== item) })} /><span>{item}</span></label>)}</div></section>
             </>
           )}

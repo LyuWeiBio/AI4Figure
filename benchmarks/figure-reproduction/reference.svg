@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="400" viewBox="0 0 800 400">
+  <title>Response over time and group means</title>
+  <rect width="800" height="400" fill="white"/>
+  <g font-family="sans-serif" font-size="13" fill="#202522">
+    <text x="27" y="40" font-size="20" font-weight="bold">A</text>
+    <text x="427" y="40" font-size="20" font-weight="bold">B</text>
+    <g stroke="#49514e" fill="none">
+      <path d="M 88 70 V 310 H 362"/>
+      <path d="M 488 70 V 310 H 762"/>
+    </g>
+    <g text-anchor="end">
+      <text x="77" y="314">0</text><text x="77" y="194">5</text><text x="77" y="74">10</text>
+      <text x="477" y="314">0</text><text x="477" y="194">5</text><text x="477" y="74">10</text>
+    </g>
+    <g text-anchor="middle">
+      <text x="130" y="334">1</text><text x="225" y="334">2</text><text x="320" y="334">3</text>
+      <text x="225" y="368">Time (h)</text>
+      <text transform="translate(32,190) rotate(-90)">Response (AU)</text>
+      <text x="555" y="334">Control</text><text x="695" y="334">Treated</text>
+      <text x="625" y="368">Group</text>
+      <text transform="translate(432,190) rotate(-90)">Mean response (AU)</text>
+    </g>
+    <g fill="#4477aa">
+      <circle cx="130" cy="262" r="5"/><circle cx="225" cy="214" r="5"/><circle cx="320" cy="190" r="5"/>
+      <rect x="524" y="222" width="62" height="88"/>
+    </g>
+    <g fill="#cc6677">
+      <circle cx="130" cy="190" r="5"/><circle cx="225" cy="142" r="5"/><circle cx="320" cy="94" r="5"/>
+      <rect x="664" y="142" width="62" height="168"/>
+    </g>
+  </g>
+</svg>

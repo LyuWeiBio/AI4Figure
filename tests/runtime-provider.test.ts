@@ -242,15 +242,18 @@ describe('provider adapter', () => {
     context.dispose();
   });
 
-  it('does not retry a compatible request when the 400 error is unrelated to structured output', async () => {
+  it.each([
+    [400, 'unknown model id'],
+    [403, 'JSON schema is not supported for this account'],
+  ] as const)('does not resend a compatible request after HTTP %s with diagnostic %s', async (status, message) => {
     process.env.ALLOWED_COMPATIBLE_HOSTS = 'gateway.example';
-    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: { message: 'unknown model id' } }), { status: 400 }));
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: { message } }), { status }));
     vi.stubGlobal('fetch', fetchMock);
     const context = createRequestContext(new Request('http://local.test'), 5_000);
     await expect(callProvider(credential({
       provider: 'compatible',
       endpoint: 'https://gateway.example/v1/chat/completions',
-    }), task, context, 4_000)).rejects.toMatchObject({ status: 400, code: 'PROVIDER_HTTP_ERROR' });
+    }), task, context, 4_000)).rejects.toMatchObject({ status, code: 'PROVIDER_HTTP_ERROR' });
     expect(fetchMock).toHaveBeenCalledOnce();
     context.dispose();
   });

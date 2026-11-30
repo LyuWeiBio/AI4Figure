@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { commitCredentialVersioned, isCredentialStorageReset, normalizeCredentialSnapshotSelection, shouldApplyCredentialSnapshot } from '@/lib/client/credential-state';
+import { commitCredentialVersioned, isCredentialStorageReset, normalizeCredentialSnapshotSelection, sharesCredentialOrigin, shouldApplyCredentialSnapshot } from '@/lib/client/credential-state';
 import type { ModelCredential } from '@/lib/types';
 
 function credential(overrides: Partial<ModelCredential> = {}): ModelCredential {
@@ -20,6 +20,22 @@ function credential(overrides: Partial<ModelCredential> = {}): ModelCredential {
     ...overrides,
   };
 }
+
+describe('credential endpoint edits', () => {
+  it('can retain the key for path edits on the same HTTPS origin', () => {
+    expect(sharesCredentialOrigin('https://GATEWAY.example:443/v1', 'https://gateway.example/v2')).toBe(true);
+  });
+
+  it.each([
+    ['https://first.example/v1', 'https://second.example/v1'],
+    ['https://first.example/v1', ''],
+    ['', 'https://second.example/v1'],
+    ['https://first.example/v1', 'https://first.example:8443/v1'],
+    ['https://first.example/v1', 'http://first.example/v1'],
+  ])('clears the previous key when replacing %s with %s', (current, next) => {
+    expect(sharesCredentialOrigin(current, next)).toBe(false);
+  });
+});
 
 describe('versioned credential commits', () => {
   it('does not restore a credential deleted while validation was in flight', () => {

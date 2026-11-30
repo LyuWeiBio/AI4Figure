@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -130,15 +130,15 @@ describe('local production runtime', () => {
   }, 10_000);
 
   it('ignores OS and editor junk files in the source fingerprint', async () => {
-    const { fingerprintSource } = await import('@/scripts/build-fingerprint.mjs');
+    const fixture = root();
+    for (const directory of ['scripts', 'public', 'lib']) mkdirSync(join(fixture, directory));
+    const modulePath = join(fixture, 'scripts/build-fingerprint.mjs');
+    copyFileSync(join(process.cwd(), 'scripts/build-fingerprint.mjs'), modulePath);
+    const { fingerprintSource } = await import(pathToFileURL(modulePath).href);
     const before = fingerprintSource().digest;
-    const junk = [join(process.cwd(), 'public', '.DS_Store'), join(process.cwd(), 'lib', '.credential-limits.ts.swp')];
-    try {
-      for (const file of junk) writeFileSync(file, 'junk');
-      expect(fingerprintSource().digest).toBe(before);
-    } finally {
-      for (const file of junk) rmSync(file, { force: true });
-    }
+    writeFileSync(join(fixture, 'public', '.DS_Store'), 'junk');
+    writeFileSync(join(fixture, 'lib', '.credential-limits.ts.swp'), 'junk');
+    expect(fingerprintSource().digest).toBe(before);
   });
 
   it('computes the same source fingerprint under different locales', () => {

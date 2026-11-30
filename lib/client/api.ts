@@ -57,6 +57,7 @@ async function safeProblem(response: Response, signal?: AbortSignal | null): Pro
   try {
     text = await boundedResponseText(response, 64_000, signal);
   } catch (error) {
+    if (isAbort(error, signal)) throw error;
     if (error instanceof ApiRequestError) return { ...error.problem, requestId };
     return { code: `HTTP_${response.status}`, message: `服务返回 HTTP ${response.status}，且错误正文无法读取。`, requestId };
   }
@@ -79,10 +80,10 @@ export async function requestJson<T>(url: string, init: RequestInit): Promise<T>
   if (!response.ok) throw new ApiRequestError(await safeProblem(response, init.signal), response.status);
   const contentType = response.headers.get('content-type') || '';
   if (!contentType.includes('json')) throw new ApiRequestError({ code: 'RESPONSE_TYPE_INVALID', message: '服务返回了非 JSON 响应。', requestId: response.headers.get('x-request-id') || undefined }, response.status);
+  const text = await boundedResponseText(response, 256_000, init.signal);
   try {
-    return JSON.parse(await boundedResponseText(response, 256_000, init.signal)) as T;
-  } catch (error) {
-    if (error instanceof ApiRequestError) throw error;
+    return JSON.parse(text) as T;
+  } catch {
     throw new ApiRequestError({ code: 'RESPONSE_JSON_INVALID', message: '服务返回了不完整的 JSON。', requestId: response.headers.get('x-request-id') || undefined }, response.status);
   }
 }

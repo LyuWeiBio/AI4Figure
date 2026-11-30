@@ -1,4 +1,5 @@
-import type { FigureReport } from '../types';
+import { panelCodeReviewLabels, reviewPanelCode } from '../panel-code-review';
+import type { ComparisonWorkspace, FigureReport, WorkspaceRecord } from '../types';
 
 export function markdownCodeBlock(value: string, language: string) {
   const longestBacktickRun = Math.max(0, ...(value.match(/`+/g) || []).map((run) => run.length));
@@ -19,9 +20,8 @@ function continued(value: string, indent = '  ') {
   return value.replace(/\r?\n/g, `\n${indent}`);
 }
 
-function bullets(items: string[], marker = '-') {
-  // Content starts after "- " (a task box is part of the content).
-  return items.length ? items.map((item) => `${marker} ${continued(item)}`).join('\n') : '- 暂无可靠信息';
+function bullets(items: string[]) {
+  return items.length ? items.map((item) => `- ${continued(item)}`).join('\n') : '- 暂无可靠信息';
 }
 
 function numbered(items: string[]) {
@@ -49,14 +49,42 @@ function provenanceLines(meta: FigureReport['meta']) {
     meta.reasoning_effort ? `- 推理参数：${meta.reasoning_effort}` : '',
     meta.max_output_tokens ? `- 输出上限：${meta.max_output_tokens} tokens（上下文预算 ${meta.context_tokens ?? '未知'}）` : '',
     meta.structured_mode ? `- 结构化输出：${meta.structured_mode}` : '',
-    meta.image_sha256 ? `- 图片 SHA-256（发送给模型的数据）：\`${meta.image_sha256}\`` : '',
-    meta.legend_sha256 ? `- Legend SHA-256：\`${meta.legend_sha256}\`（发送 ${meta.legend_characters_sent ?? '?'} / ${meta.legend_characters ?? '?'} 字）` : '',
+    meta.image_sha256 ? `- 图片 SHA-256（重编码后的 Base64 正文）：\`${meta.image_sha256}\`` : '',
+    meta.legend_sha256 ? `- Legend SHA-256（截断前全文）：\`${meta.legend_sha256}\`（发送 ${meta.legend_characters_sent ?? '?'} / ${meta.legend_characters ?? '?'} 字）` : '',
   ].filter(Boolean);
   return lines.length ? `\n${lines.join('\n')}` : '';
 }
 
+function comparisonSection({ candidateName, comparison }: ComparisonWorkspace) {
+  if (!comparison) return '';
+  const dimensions = comparison.dimensions.map((item) =>
+    `| ${markdownTableCell(item.name)} | ${item.score} | ${markdownTableCell(item.reference)} | ${markdownTableCell(item.candidate)} | ${item.priority} | ${markdownTableCell(item.fix)} |`
+  ).join('\n');
+  return `
+## 图像对照
+
+- 复现图：${continued(candidateName || '当前版本')}
+- 视觉相似度（模型估计）：${comparison.overall_score} / 100
+
+${comparison.summary}
+
+| 维度 | 估计分 | 参考图 | 复现图 | 优先级 | 修改建议 |
+|---|---|---|---|---|---|
+${dimensions}
+
+### 优先修正项
+${bullets(comparison.blocking_issues)}
+
+### 下一轮修改顺序
+${numbered(comparison.next_iteration)}
+
+### 结果说明
+${bullets(comparison.limitations)}
+`;
+}
+
 /** The whole report as Markdown; backs both 复制完整分析 and 导出 Markdown. */
-export function reportToMarkdown(report: FigureReport) {
+export function reportToMarkdown(report: FigureReport, workspace?: Pick<WorkspaceRecord, 'checkedItems' | 'comparison'>) {
   const panels = report.panels.map((panel) => `### Panel ${panel.id} · ${panel.chart_type}\n\n${panel.purpose}\n\n- 可见元素：${continued(panel.visible_elements.join('；'))}\n- 视觉编码：${continued(panel.encodings.join('；'))}\n- 输入数据：${continued(panel.input_data.join('；'))}\n- 主要发现：${continued(panel.finding)}\n- 科学解读：${continued(panel.interpretation)}\n- 方法：${continued(panel.methods.join('；'))}\n- 证据：${panel.source_tags.join(' / ')}；证据充分度：${panel.confidence}`).join('\n\n');
   const steps = report.reproduction.workflow_steps.map((step, index) => {
     const prefix = `${index + 1}. `;
@@ -70,6 +98,12 @@ export function reportToMarkdown(report: FigureReport) {
   const promptBlock = markdownCodeBlock(recommendedPrompt.prompt, 'text');
   const pythonBlock = markdownCodeBlock(report.reproduction.python_code, 'python');
   const rBlock = markdownCodeBlock(report.reproduction.r_code, 'r');
+  const codeChecks = (['python', 'r'] as const).flatMap((language) => {
+    const code = language === 'python' ? report.reproduction.python_code : report.reproduction.r_code;
+    return reviewPanelCode(report.panels, code, language).map((check) =>
+      `| ${language === 'python' ? 'Python' : 'R'} | ${markdownTableCell(check.panelId)} | ${markdownTableCell(check.expected)} | ${panelCodeReviewLabels[check.status]} | ${markdownTableCell(check.detail)} |`
+    );
+  }).join('\n');
   return `# ${report.overview.title}
 
 > ${report.overview.summary.replace(/\r?\n/g, '\n> ')}
@@ -168,6 +202,14 @@ ${pythonBlock}
 
 ${rBlock}
 
+### 逐面板代码检查
+
+按面板标记检查绘图调用。坐标轴、单位、分组和布局仍需用出图结果核对。
+
+| 语言 | 面板 | 报告图型 | 静态检查 | 依据 |
+|---|---|---|---|---|
+${codeChecks}
+
 **导出规格：** ${continued(report.reproduction.export_spec)}
 
 ## 核查
@@ -192,6 +234,6 @@ ${report.uncertainties.length ? `| 事项 | 原因 | 核实方式 | 重要性 |\
 ${numbered(report.follow_up_questions)}
 
 ## 最小可复现清单
-${bullets(report.minimum_checklist, '- [ ]')}
-`;
+${[...new Set(report.minimum_checklist)].map((item) => `- [${workspace?.checkedItems.includes(item) ? 'x' : ' '}] ${continued(item)}`).join('\n') || '- 暂无可靠信息'}
+${workspace ? comparisonSection(workspace.comparison) : ''}`;
 }

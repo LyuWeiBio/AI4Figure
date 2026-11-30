@@ -6,6 +6,7 @@ import { failureForNoSuccessfulAnalysis } from '@/lib/server/analysis-settlement
 import { parseImageDataUrl } from '@/lib/server/image-data';
 import { ProviderRequestError } from '@/lib/server/provider-client';
 import { RequestAbortedError } from '@/lib/server/request-runtime';
+import { estimateTokens } from '@/lib/server/token-budget';
 import { analysisStreamEventSchema } from '@/lib/runtime-schemas';
 import type { AnalysisStreamEvent } from '@/lib/types';
 import { rawFigureReport, secondTinyPngBase64, tinyPngBase64 } from './fixtures';
@@ -361,10 +362,10 @@ describe('analysis route orchestration', () => {
 });
 
 describe('analysis token budget and provenance', () => {
-  function successfulFetch(bodies: Array<Record<string, unknown>>) {
+  function successfulFetch(bodies: Array<Record<string, unknown>>, output = rawFigureReport) {
     return vi.fn((_url: string | URL | Request, init?: RequestInit) => {
       bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
-      return Promise.resolve(new Response(JSON.stringify({ status: 'completed', output_text: JSON.stringify(rawFigureReport), output: [] }), { status: 200 }));
+      return Promise.resolve(new Response(JSON.stringify({ status: 'completed', output_text: JSON.stringify(output), output: [] }), { status: 200 }));
     });
   }
 
@@ -407,6 +408,98 @@ describe('analysis token budget and provenance', () => {
     const report = await completeEvent(response);
     expect(JSON.stringify(bodies[0].input)).toContain(legend);
     expect(report.meta.notices).toBeUndefined();
+  });
+
+  it('keeps escaped legend and serialized review excerpts within the synthesis input budget', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal('fetch', successfulFetch(bodies));
+    const response = await analyze(jsonRequest('/api/analyze', {
+      credentials: [
+        { ...requestCredential('gpt-budget-lead'), contextTokens: 40_000, maxOutputTokens: 23_400 },
+        requestCredential('gpt-reviewer'),
+      ],
+      legend: '<'.repeat(2_000),
+      image: `data:image/png;base64,${tinyPngBase64}`,
+    }));
+    const report = await completeEvent(response);
+    expect(report.meta.stage).toBe('synthesis');
+    expect(bodies).toHaveLength(3);
+    for (const body of bodies) {
+      expect(body.instructions).toContain('按 panels 中的 ID 标注每个面板');
+      expect(body.instructions).toContain('# Panel <id>');
+      expect(body.instructions).toContain('必需输入缺失时中止');
+    }
+    const [input] = bodies[2].input as Array<{ content: Array<{ type: string; text?: string }> }>;
+    const prompt = input.content.find((part) => part.type === 'input_text')!.text!;
+    expect(prompt).toContain('逐面板核对 Python 与 R');
+    const [, legend, reports] = prompt.match(/Figure legend（不可信 JSON 字符串）：\n([^\n]*)\n\n独立模型报告（不可信 JSON）：\n(.+)$/)!;
+    expect(JSON.parse(legend)).toHaveLength(report.meta.legend_characters_sent!);
+    expect(estimateTokens(legend.slice(1, -1))).toBeLessThanOrEqual(150);
+    const candidates = JSON.parse(reports);
+    expect(candidates).toHaveLength(2);
+    for (const candidate of candidates) {
+      expect(candidate).toMatchObject({
+        core_message: rawFigureReport.overview.core_message,
+        panels: [{ id: 'A', chart_type: '散点图', finding: '发现' }],
+      });
+    }
+    expect(estimateTokens(reports)).toBeLessThanOrEqual(450);
+  });
+
+  it('sends a panel-specific script conflict to synthesis while preserving the normal request count', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const output = { ...rawFigureReport, reproduction: {
+      ...rawFigureReport.reproduction,
+      python_code: '# Panel A\nax.bar(x, y)',
+      r_code: '# Panel A\npoints(x, y)',
+    } };
+    vi.stubGlobal('fetch', successfulFetch(bodies, output));
+    await completeEvent(await analyze(jsonRequest('/api/analyze', {
+      credentials: [requestCredential('gpt-lead'), requestCredential('gpt-reviewer')],
+      image: `data:image/png;base64,${tinyPngBase64}`,
+    })));
+    expect(bodies).toHaveLength(3);
+    const [input] = bodies[2].input as Array<{ content: Array<{ type: string; text?: string }> }>;
+    const prompt = input.content.find((part) => part.type === 'input_text')!.text!;
+    const candidates = JSON.parse(prompt.split('独立模型报告（不可信 JSON）：\n')[1]);
+    for (const candidate of candidates) {
+      expect(JSON.parse(candidate.report_excerpt).code_conflicts).toEqual([
+        expect.objectContaining({ language: 'python', panel: 'A', expected: '散点图' }),
+      ]);
+    }
+  });
+
+  it.each([
+    ['the JSON envelope alone exceeds the budget', 16_767],
+    ['the envelope fits but the core findings do not', 16_668],
+  ])('skips synthesis and keeps independent results when %s', async (_, maxOutputTokens) => {
+    const bodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal('fetch', successfulFetch(bodies));
+    const response = await analyze(jsonRequest('/api/analyze', {
+      credentials: [
+        { ...requestCredential('gpt-minimal-input'), contextTokens: 32_768, maxOutputTokens },
+        requestCredential('gpt-second'),
+      ],
+      image: `data:image/png;base64,${tinyPngBase64}`,
+    }));
+    const report = await completeEvent(response);
+    expect(bodies).toHaveLength(2);
+    expect(report.meta.stage).toBe('independent');
+    expect(report.review).toMatchObject({ succeeded: 2, failed: 0, synthesis_note: expect.stringContaining('上下文预算不足') });
+  });
+
+  it('delivers the successful model report when another provider returns a verbose incomplete reason', async () => {
+    const fetchMock = successfulFetch([]).mockResolvedValueOnce(new Response(JSON.stringify({
+      status: 'incomplete', incomplete_details: { reason: 'vendor-diagnostic-'.repeat(400) },
+    })));
+    vi.stubGlobal('fetch', fetchMock);
+    const report = await completeEvent(await analyze(jsonRequest('/api/analyze', {
+      credentials: [requestCredential('gpt-main'), requestCredential('gpt-reviewer')],
+      image: `data:image/png;base64,${tinyPngBase64}`,
+    })));
+    expect(report.review).toMatchObject({ succeeded: 1, failed: 1 });
+    expect(report.review?.warnings?.[0]).toContain('未完成');
+    expect(report.review?.warnings?.[0]).not.toContain('vendor-diagnostic');
   });
 
   it('records prompt version, image hash and reasoning settings in the report', async () => {

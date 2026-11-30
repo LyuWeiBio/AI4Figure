@@ -85,9 +85,9 @@ source fingerprint cover it. Moving it under `build/` would omit both checks.
 The root alias is a production dependency because the documented
 `npm ci --omit=dev` workflow still builds the app.
 
-AI4Figure uses Vinext 1.0.0-beta.8, Vite 8.3.5 and plugin-rsc 0.5.34 on
-Node 22.23.2–22.x; the reference used Vinext 1.2.0, Vite 8.3.4 and plugin-rsc
-0.5.38. Only the CommonJS and dynamic-import consumer versions match.
+AI4Figure uses Vinext 1.0.0, Vite 8.3.5 and plugin-rsc 0.5.38 on
+Node 22.23.2–22.x. The reference used Vinext 1.2.0 and Vite 8.3.4 with
+the same plugin-rsc, CommonJS and dynamic-import consumer versions.
 There are currently no variable dynamic imports/requires in `app/` or `lib/`,
 so the regression suite also builds and executes isolated production fixtures
 with the real installed plugins. It runs automatically as part of `npm test`.
