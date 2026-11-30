@@ -44,6 +44,36 @@ function leaves(value: unknown): string[] {
 }
 
 describe('Markdown export', () => {
+  it('keeps independent Python and R diagnostics attached to the correct panel', () => {
+    const fixture = { ...report, panels: [{ ...report.panels[0], id: 'A', chart_type: '散点图' }],
+      reproduction: { ...report.reproduction, python_code: '# Panel A\nax.bar(x,y)', r_code: '# Panel A\npoints(x,y)' } };
+    const markdown = reportToMarkdown(fixture);
+    expect(markdown).toContain('| Python | A | 散点图 | 图型可能不符 |');
+    expect(markdown).toContain('| R | A | 散点图 | 识别到对应图型 |');
+    expect(reportToMarkdown(report)).toContain('待人工核对');
+  });
+  it('exports current checklist selections and the completed comparison without embedding image data', () => {
+    const withChecklist = { ...report, minimum_checklist: ['样本量', '分组'] };
+    const workspace = {
+      checkedItems: ['样本量', '已过期的条目'],
+      comparison: {
+        candidateName: 'draft.png', candidateImage: 'data:image/png;base64,PRIVATE',
+        comparison: {
+          overall_score: 72, summary: '参考图与草稿的比例不同',
+          dimensions: [{ name: '布局', score: 60, reference: 'A | B', candidate: 'A 上 B 下', fix: '改为并排', priority: '高' as const }],
+          blocking_issues: ['布局有偏差'], next_iteration: ['调整间距'], limitations: ['缺少原始数据'],
+        },
+      },
+    };
+    const markdown = reportToMarkdown(withChecklist, workspace);
+    expect(markdown).toContain('- [x] 样本量\n- [ ] 分组');
+    expect(markdown).not.toMatch(/已过期的条目|data:image/);
+    for (const value of ['draft.png', '72 / 100', '参考图与草稿的比例不同', 'A \\| B', 'A 上 B 下', '改为并排', '布局有偏差', '调整间距', '缺少原始数据']) {
+      expect(markdown).toContain(value);
+    }
+    expect(reportToMarkdown(withChecklist, { ...workspace, comparison: { ...workspace.comparison, comparison: null } })).not.toContain('## 图像对照');
+  });
+
   it('contains every text field the report tabs show', () => {
     const markdown = reportToMarkdown(report);
     const missing = leaves(report).filter((leaf) => !markdown.includes(leaf) && !markdown.includes(markdownTableCell(leaf)));

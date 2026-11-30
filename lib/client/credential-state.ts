@@ -7,6 +7,16 @@ export type CommitDecision =
   | { ok: true; next: ModelCredential[] }
   | { ok: false; reason: 'conflict' | 'deleted' | 'limit' };
 
+export function sharesCredentialOrigin(currentEndpoint: string, nextEndpoint: string) {
+  try {
+    const current = new URL(currentEndpoint);
+    const next = new URL(nextEndpoint);
+    return current.protocol === 'https:' && next.protocol === 'https:' && current.origin === next.origin;
+  } catch {
+    return false;
+  }
+}
+
 export function shouldApplyCredentialSnapshot(
   startedGeneration: number,
   currentGeneration: number,

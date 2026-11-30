@@ -142,6 +142,7 @@ export function parseModelOutput<T>(schema: z.ZodType<T>, value: unknown): T {
   const result = schema.safeParse(value);
   if (result.success) return result.data;
   throw new ModelOutputValidationError(
-    result.error.issues.map((issue) => `${issue.path.join('.') || 'root'} ${issue.message}`),
+    result.error.issues.map((issue) =>
+      `${issue.path.join('.') || 'root'} ${issue.code === 'unrecognized_keys' ? '含有未声明的字段' : issue.message}`),
   );
 }

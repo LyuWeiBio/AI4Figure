@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { consumeAnalysisStream, fetchLocal, requestConnectionValidation } from '@/lib/client/api';
+import { consumeAnalysisStream, fetchLocal, requestConnectionValidation, requestJson } from '@/lib/client/api';
 import { rawFigureReport } from './fixtures';
 
 const requestId = '12345678-test-request';
@@ -92,6 +92,22 @@ describe('connection result validation', () => {
 });
 
 describe('local server failures', () => {
+  it.each([200, 503])('preserves cancellation while reading an HTTP %s response body', async (status) => {
+    const controller = new AbortController();
+    const reason = new Error('closed while reading');
+    const body = new ReadableStream<Uint8Array>({
+      pull(stream) {
+        controller.abort(reason);
+        stream.error(reason);
+      },
+    }, { highWaterMark: 0 });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body, {
+      status, headers: { 'content-type': 'application/json' },
+    })));
+
+    await expect(requestJson('/api/validate-connection', { signal: controller.signal })).rejects.toBe(reason);
+  });
+
   it('reports an unreachable local server in Chinese and keeps cancellation unchanged', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch')));
     await expect(requestConnectionValidation({}, { provider: 'openai', model: 'm', endpoint: 'https://api.openai.com/v1/responses' }))

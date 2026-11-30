@@ -35,7 +35,10 @@ const eslintConfig = defineConfig([
       'no-undef': 'off',
     },
   },
-  globalIgnores(['.next/**', 'out/**', 'build/**', 'dist/**', 'next-env.d.ts']),
+  globalIgnores([
+    '.next/**', '.vinext/**', 'out/**', 'build/**', 'dist/**', 'coverage/**', 'next-env.d.ts',
+    '.ai4figure-runtime/**', '.wrangler/**', '.vercel/**', 'outputs/**', 'work/**',
+  ]),
 ]);
 
 export default eslintConfig;

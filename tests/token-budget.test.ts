@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_MAX_OUTPUT_TOKENS } from '@/lib/credential-limits';
 import { parseCredential } from '@/lib/server/credential-input';
-import { contextTokenBudget, estimateTokens, fitTextToTokenBudget, legendTruncationNotice } from '@/lib/server/token-budget';
+import { contextTokenBudget, estimateTokens, fitTextToTokenBudget, legendTruncationNotice, promptJson } from '@/lib/server/token-budget';
 
 describe('token budget', () => {
   it('estimates CJK and symbols conservatively instead of counting characters as tokens', () => {
@@ -25,6 +25,20 @@ describe('token budget', () => {
     expect(fitted.text).toBe('😀😀');
     expect(fitted.keptCharacters).toBe(2);
     expect(fitted.originalCharacters).toBe(3);
+  });
+
+  it('fits the serialized text including markup, quotes, supplementary characters and controls', () => {
+    const source = '<a\n"b\\>\u0000\ud800图😀';
+    for (let budget = 0; budget <= 20; budget++) {
+      const fitted = fitTextToTokenBudget(source, budget, 'json-string');
+      const sent = promptJson(fitted.text).slice(1, -1);
+      expect(fitted.estimatedTokens).toBe(estimateTokens(sent));
+      expect(fitted.estimatedTokens).toBeLessThanOrEqual(budget);
+      if (fitted.truncated) {
+        const plusOne = [...source].slice(0, fitted.keptCharacters + 1).join('');
+        expect(estimateTokens(promptJson(plusOne).slice(1, -1))).toBeGreaterThan(budget);
+      }
+    }
   });
 
   it('reserves the full configured output limit when sizing input', () => {

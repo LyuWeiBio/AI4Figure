@@ -1,0 +1,7 @@
+group,time_h,response_au
+Control,1,2
+Control,2,4
+Control,3,5
+Treated,1,5
+Treated,2,7
+Treated,3,9

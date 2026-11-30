@@ -27,8 +27,9 @@ export function parseCredential(value: unknown, index = 0): ProviderCredential {
   if (provider !== 'openai' && provider !== 'anthropic' && provider !== 'gemini' && provider !== 'kimi' && provider !== 'compatible') {
     throw new Error('模型提供商无效。');
   }
-  const model = textValue(entry.model).slice(0, 160);
+  const model = textValue(entry.model);
   const apiKey = textValue(entry.apiKey);
+  if (model.length > 160) throw new Error('模型 ID 不能超过 160 个字符。');
   if (!model || !/^[A-Za-z0-9._:/@-]+$/.test(model)) throw new Error('模型 ID 格式无效。');
   if (apiKey.length < 8 || apiKey.length > 4_096) throw new Error('API Key 格式无效。');
   // Keys travel in an HTTP header, which cannot carry anything but Latin-1;

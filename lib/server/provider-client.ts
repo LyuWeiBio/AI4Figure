@@ -357,8 +357,9 @@ function extractProviderText(provider: ProviderId, endpoint: string, payload: un
   if (provider === 'openai' || (provider === 'compatible' && /\/responses\/?$/.test(new URL(endpoint).pathname))) {
     const status = textValue(root.status);
     if (status !== 'completed') {
-      const reason = textValue(objectValue(root.incomplete_details).reason) || status;
-      throw new ProviderRequestError(`模型响应未完成：${reason || 'missing_status'}。`, 422, 'PROVIDER_INCOMPLETE', false);
+      const reason = objectValue(root.incomplete_details).reason;
+      const message = reason === 'max_output_tokens' ? '模型输出达到 token 上限，结构化报告被截断。' : '模型响应未完成，请检查提供商状态。';
+      throw new ProviderRequestError(message, 422, 'PROVIDER_INCOMPLETE', false);
     }
     const output = Array.isArray(root.output) ? root.output.map(objectValue) : [];
     if (output.some((item) => Array.isArray(item.content) && item.content.map(objectValue).some((part) => part.type === 'refusal'))) {
@@ -374,7 +375,7 @@ function extractProviderText(provider: ProviderId, endpoint: string, payload: un
     const stopReason = textValue(root.stop_reason);
     if (stopReason === 'max_tokens') throw new ProviderRequestError('模型输出达到 token 上限，结构化报告被截断。', 422, 'PROVIDER_TRUNCATED', false);
     if (stopReason === 'refusal') throw new ProviderRequestError('模型拒绝了这次请求。', 422, 'PROVIDER_REFUSAL', false);
-    if (stopReason !== 'end_turn' && stopReason !== 'stop_sequence') throw new ProviderRequestError(`模型响应未正常完成：${stopReason || 'missing_stop_reason'}。`, 422, 'PROVIDER_INCOMPLETE', false);
+    if (stopReason !== 'end_turn' && stopReason !== 'stop_sequence') throw new ProviderRequestError('模型响应未正常完成。', 422, 'PROVIDER_INCOMPLETE', false);
     const text = Array.isArray(root.content)
       ? root.content.map(objectValue).filter((item) => item.type === 'text').map((item) => textValue(item.text)).join('')
       : '';
@@ -384,7 +385,7 @@ function extractProviderText(provider: ProviderId, endpoint: string, payload: un
   if (provider === 'gemini') {
     const status = textValue(root.status);
     if (status !== 'completed') {
-      throw new ProviderRequestError(`Gemini 响应未完成：${status || 'unknown'}。`, 422, 'PROVIDER_INCOMPLETE', false);
+      throw new ProviderRequestError('Gemini 响应未完成。', 422, 'PROVIDER_INCOMPLETE', false);
     }
     const text = Array.isArray(root.steps)
       ? root.steps.map(objectValue).filter((step) => step.type === 'model_output' && Array.isArray(step.content)).flatMap((step) => step.content as unknown[]).map(objectValue).filter((part) => part.type === 'text').map((part) => textValue(part.text)).join('')
@@ -395,7 +396,7 @@ function extractProviderText(provider: ProviderId, endpoint: string, payload: un
   const choice = Array.isArray(root.choices) ? objectValue(root.choices[0]) : {};
   const finishReason = textValue(choice.finish_reason);
   if (finishReason === 'length') throw new ProviderRequestError('模型输出达到 token 上限，结构化报告被截断。', 422, 'PROVIDER_TRUNCATED', false);
-  if (finishReason !== 'stop') throw new ProviderRequestError(`模型响应未正常完成：${finishReason || 'missing_finish_reason'}。`, 422, 'PROVIDER_INCOMPLETE', false);
+  if (finishReason !== 'stop') throw new ProviderRequestError('模型响应未正常完成。', 422, 'PROVIDER_INCOMPLETE', false);
   const message = objectValue(choice.message);
   if (textValue(message.refusal)) throw new ProviderRequestError('模型拒绝了这次请求。', 422, 'PROVIDER_REFUSAL', false);
   const content = typeof message.content === 'string'
@@ -451,7 +452,7 @@ export async function callProvider<T>(
       context.throwIfAborted();
       if (child.timedOut()) throw new ProviderRequestError('模型在本阶段时限内未完成。', 504, 'PROVIDER_TIMEOUT');
       if (!readHint) await response.body?.cancel().catch(() => undefined);
-      return { response, body: { text: errorHint, bytes: new TextEncoder().encode(errorHint).byteLength }, mode, failed: true as const };
+      return { response, body: { text: errorHint, bytes: new TextEncoder().encode(errorHint).byteLength }, mode, mayFallback, failed: true as const };
     }
     let body: { text: string; bytes: number };
     try {
@@ -474,7 +475,7 @@ export async function callProvider<T>(
 
   try {
     let attempt = await perform('native-schema');
-    if (attempt.failed && credential.provider === 'compatible' && supportsJsonObjectFallback(attempt.body.text)) {
+    if (attempt.failed && attempt.mayFallback && supportsJsonObjectFallback(attempt.body.text)) {
       attempt = await perform('json-object');
     }
     if (attempt.failed) {

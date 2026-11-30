@@ -1564,6 +1564,45 @@ body:has(.settings-dialog[open]) {
   margin-right: 8px;
 }
 
+.panel-code-check {
+  margin: 16px 0;
+  padding: 12px 16px;
+  border-left: 3px solid var(--line-strong);
+  background: var(--surface-subtle);
+  overflow-wrap: anywhere;
+}
+
+.panel-code-check p, .panel-code-check ul {
+  margin: 6px 0;
+  font-size: var(--text-small);
+}
+
+.panel-code-check ul {
+  padding: 0;
+  list-style: none;
+}
+
+.panel-code-check li {
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+}
+
+.panel-code-check li span {
+  margin-left: 12px;
+  color: var(--muted-strong);
+}
+
+.panel-code-check [data-status="mismatch"] {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.panel-code-check button {
+  color: var(--accent-dark);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 .review-summary > div:first-child > span {
   color: var(--accent);
   font-size: var(--text-meta);
@@ -2110,6 +2149,7 @@ body:has(.settings-dialog[open]) {
 
 .code-header > div:last-child {
   display: flex;
+  flex-wrap: wrap;
 }
 
 .code-header button {

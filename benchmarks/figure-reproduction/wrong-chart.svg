@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="400" viewBox="0 0 800 400">
+  <title>Negative control: bars were substituted for the scatterplot in panel A</title>
+  <rect width="800" height="400" fill="white"/>
+  <g font-family="sans-serif" font-size="13" fill="#202522">
+    <text x="27" y="40">A</text><text x="427" y="40">B</text>
+    <path d="M88 70V310H362 M488 70V310H762" fill="none" stroke="black"/>
+    <g text-anchor="end">
+      <text x="77" y="314">0</text><text x="77" y="194">5</text><text x="77" y="74">10</text>
+      <text x="477" y="314">0</text><text x="477" y="194">5</text><text x="477" y="74">10</text>
+    </g>
+    <g text-anchor="middle">
+      <text x="130" y="334">1</text><text x="225" y="334">2</text><text x="320" y="334">3</text>
+      <text x="225" y="368">Time (h)</text><text transform="translate(32 190) rotate(-90)">Response (AU)</text>
+      <text x="555" y="334">Control</text><text x="695" y="334">Treated</text>
+      <text x="625" y="368">Group</text><text transform="translate(432 190) rotate(-90)">Mean response (AU)</text>
+    </g>
+    <g fill="#4477aa">
+      <rect x="115" y="262" width="15" height="48"/><rect x="210" y="214" width="15" height="96"/>
+      <rect x="305" y="190" width="15" height="120"/><rect x="524" y="222" width="62" height="88"/>
+    </g>
+    <g fill="#cc6677">
+      <rect x="130" y="190" width="15" height="120"/><rect x="225" y="142" width="15" height="168"/>
+      <rect x="320" y="94" width="15" height="216"/><rect x="664" y="142" width="62" height="168"/>
+    </g>
+  </g>
+</svg>
