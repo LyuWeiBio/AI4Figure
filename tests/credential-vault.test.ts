@@ -150,6 +150,29 @@ describe('credential vault persistence', () => {
     expect((await loadCredentialVault()).credentials).toEqual([]);
   });
 
+  it('round-trips compatible output preferences with their verified configurations', async () => {
+    const { sessionStorage } = installStorage();
+    const verified = {
+      ...credential('session'),
+      provider: 'compatible' as const,
+      endpoint: 'https://gateway.example/v1/chat/completions',
+      structuredMode: 'json-object' as const,
+      verifiedAt: '2026-01-01T00:00:00.000Z',
+    };
+    const remembered = { ...verified, id: 'remembered-mode', secretPersistence: 'remembered' as const };
+    const legacy = { ...verified, id: 'legacy-mode', structuredMode: undefined };
+    const changed = { ...verified, id: 'normalized-mode', endpoint: 'https://gateway.example/v1' };
+    await saveCredentialVault([verified, remembered, legacy, changed], verified.id);
+    const restored = (await loadCredentialVault()).credentials;
+    const modes = new Map(restored.map(({ id, structuredMode }) => [id, structuredMode]));
+    expect(modes.get(verified.id)).toBe('json-object');
+    expect(modes.get(remembered.id)).toBe('json-object');
+    expect(modes.get(legacy.id)).toBeUndefined();
+    expect(modes.get(changed.id)).toBeUndefined();
+    sessionStorage.clear();
+    expect((await loadCredentialVault()).credentials).toMatchObject([{ id: remembered.id, structuredMode: 'json-object' }]);
+  });
+
   it('round-trips the full combined session and remembered capacity without truncating durable entries', async () => {
     const { sessionStorage } = installStorage();
     const sessionCredentials = Array.from({ length: 20 }, (_, index) => credential('session', `session-${index + 1}`));

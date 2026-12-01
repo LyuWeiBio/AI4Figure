@@ -647,6 +647,13 @@ input::placeholder {
   border-top: 1px solid var(--line);
 }
 
+.review-model-list .evidence-review-option {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  margin: .35rem 0 0;
+}
+
 .review-model-list > p {
   margin: 0 0 7px;
   color: var(--muted);
@@ -2649,6 +2656,15 @@ body:has(.settings-dialog[open]) {
 
 .dimension-fix > span {
   color: var(--accent) !important;
+}
+
+.comparison-provenance {
+  font-size: .875rem;
+  overflow-wrap: anywhere;
+}
+
+.comparison-provenance summary {
+  cursor: pointer;
 }
 
 .comparison-limit {

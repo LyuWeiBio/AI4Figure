@@ -1,5 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { fingerprintDist, fingerprintSource, manifestPath } from './build-fingerprint.mjs';
+import { assertInstalledDependencies } from './check-installed-dependencies.mjs';
+
+try {
+  assertInstalledDependencies();
+} catch (error) {
+  console.error(error.message);
+  process.exit(1);
+}
 
 let recorded;
 try {

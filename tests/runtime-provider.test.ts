@@ -242,6 +242,31 @@ describe('provider adapter', () => {
     context.dispose();
   });
 
+  it.each([false, true])('uses the saved JSON mode first even when gateway support changed (%s)', async (changed) => {
+    process.env.ALLOWED_COMPATIBLE_HOSTS = 'gateway.example';
+    const fetchMock = vi.fn();
+    if (changed) fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({
+      error: { message: 'response_format json_object is not supported' },
+    }), { status: 422 }));
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({
+      choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ ok: true }) } }],
+    })));
+    vi.stubGlobal('fetch', fetchMock);
+    const context = createRequestContext(new Request('http://local.test'), 5_000);
+    try {
+      const result = await callProvider(credential({
+        provider: 'compatible',
+        endpoint: 'https://gateway.example/v1/chat/completions',
+        structuredMode: 'json-object',
+      }), task, context, 4_000);
+      const formats = fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init.body)).response_format.type);
+      expect(formats).toEqual(changed ? ['json_object', 'json_schema'] : ['json_object']);
+      expect(result.meta.structuredMode).toBe(changed ? 'native-schema' : 'json-object');
+    } finally {
+      context.dispose();
+    }
+  });
+
   it.each([
     [400, 'unknown model id'],
     [403, 'JSON schema is not supported for this account'],

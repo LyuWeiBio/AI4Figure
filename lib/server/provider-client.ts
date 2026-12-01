@@ -1,6 +1,7 @@
-import type { ProviderId, ReasoningEffort } from '../types';
+import type { ProviderId, ReasoningEffort, StructuredOutputMode } from '../types';
 import type { ValidatedImage } from './image-data';
 import { authorizeProviderEndpoint } from './provider-security';
+import { sha256Hex } from './report-provenance';
 import { AsyncInFlightGate, createChildSignal, RequestAbortedError, safeLog, ServerBusyError, type RequestContext } from './request-runtime';
 
 export type ProviderCredential = {
@@ -13,10 +14,11 @@ export type ProviderCredential = {
   reasoningEffort: ReasoningEffort;
   contextTokens: number;
   maxOutputTokens: number;
+  structuredMode?: StructuredOutputMode;
 };
 
 export type ProviderTask<T> = {
-  name: 'figure_report' | 'comparison_report' | 'vision_probe';
+  name: 'figure_report' | 'evidence_review' | 'comparison_report' | 'vision_probe';
   schema: Record<string, unknown>;
   parse(value: unknown): T;
   systemPrompt: string;
@@ -35,7 +37,7 @@ export type ProviderResult<T> = {
     upstreamRequestId?: string;
     finishReason?: string;
     usage?: unknown;
-    structuredMode: 'native-schema' | 'json-object';
+    structuredMode: StructuredOutputMode;
   };
 };
 
@@ -55,6 +57,9 @@ export class ProviderRequestError extends Error {
 
 const outboundGate = new AsyncInFlightGate(8);
 const MAX_PROVIDER_RESPONSE_BYTES = 2_000_000;
+const COMPATIBLE_MODE_TTL_MS = 10 * 60_000;
+const MAX_COMPATIBLE_MODE_ENTRIES = 128;
+const compatibleModes = new Map<string, { mode: StructuredOutputMode; expiresAt: number }>();
 
 // Map only machine-readable fields of an error body; provider text is never echoed.
 function providerErrorReason(errorBody: string): 'invalid-key' | 'region' | null {
@@ -168,16 +173,16 @@ export function schemaForProvider(provider: ProviderId, schema: Record<string, u
   return visit(schema) as Record<string, unknown>;
 }
 
-function systemPromptForMode(task: ProviderTask<unknown>, mode: 'native-schema' | 'json-object') {
+function systemPromptForMode(task: ProviderTask<unknown>, mode: StructuredOutputMode) {
   if (mode !== 'json-object') return task.systemPrompt;
   const contract = JSON.stringify(task.schema);
-  return `${task.systemPrompt}\n\n兼容端点未接受原生 JSON Schema 模式。你仍必须只输出一个满足以下 JSON Schema 的 JSON 对象，不要附加文字：\n${contract.slice(0, 50_000)}`;
+  return `${task.systemPrompt}\n\n当前使用 JSON 对象模式。你必须只输出一个满足以下 JSON Schema 的 JSON 对象，不要附加文字：\n${contract.slice(0, 50_000)}`;
 }
 
 export function buildProviderRequest(
   credential: ProviderCredential,
   task: ProviderTask<unknown>,
-  mode: 'native-schema' | 'json-object' = 'native-schema',
+  mode: StructuredOutputMode = 'native-schema',
   requestCacheKey?: string,
 ): RequestInit {
   const { provider, model, apiKey } = credential;
@@ -338,10 +343,14 @@ async function readCompatibleErrorHint(response: Response, signal: AbortSignal) 
   }
 }
 
-function supportsJsonObjectFallback(errorHint: string) {
+function rejectedOutputMode(mode: StructuredOutputMode, errorHint: string) {
+  if (providerErrorReason(errorHint)) return false;
   const normalized = errorHint.toLowerCase();
-  return /(?:response[_ -]?format|json[_ -]?schema|\bschema\b|structured[_ -]?output)/.test(normalized)
-    && /(?:unsupported|not supported|unknown|unrecognized|invalid|not allowed|unexpected)/.test(normalized);
+  const modePattern = mode === 'json-object'
+    ? /\bjson[_ -]?object\b/
+    : /(?:response[_ -]?format|json[_ -]?schema|\bschema\b|structured[_ -]?output)/;
+  return modePattern.test(normalized)
+    && /(?:unsupported|not supported|does not support|unknown|unrecognized|invalid|not allowed|unexpected)/.test(normalized);
 }
 
 function objectValue(value: unknown): Record<string, unknown> {
@@ -418,6 +427,15 @@ export async function callProvider<T>(
 ): Promise<ProviderResult<T>> {
   context.throwIfAborted();
   const endpoint = authorizeProviderEndpoint(credential.provider, credential.endpoint);
+  // A probe tests its own small schema. Analysis and comparison learn from
+  // actual task responses, separately for each schema and credential.
+  const modeKey = credential.provider === 'compatible' && task.name !== 'vision_probe'
+    ? await sha256Hex(JSON.stringify([
+      endpoint.href, credential.model, credential.apiKey, credential.structuredMode,
+      task.name, task.reasoningEffort ?? credential.reasoningEffort, credential.contextTokens,
+      task.maxOutputTokens ?? credential.maxOutputTokens, credential.maxOutputTokens,
+    ]))
+    : undefined;
   let release: () => void;
   try {
     release = await outboundGate.acquire(context.signal);
@@ -429,7 +447,7 @@ export async function callProvider<T>(
   const child = createChildSignal(context, perCallCapMs);
   const startedAt = performance.now();
 
-  const perform = async (mode: 'native-schema' | 'json-object') => {
+  const perform = async (mode: StructuredOutputMode) => {
     let response: Response;
     try {
       context.throwIfAborted();
@@ -445,7 +463,7 @@ export async function callProvider<T>(
       throw new ProviderRequestError('模型端点返回了重定向，已按安全策略拒绝。', 502, 'PROVIDER_REDIRECT');
     }
     if (!response.ok) {
-      const mayFallback = credential.provider === 'compatible' && mode === 'native-schema' && (response.status === 400 || response.status === 422);
+      const mayFallback = credential.provider === 'compatible' && (response.status === 400 || response.status === 422);
       // 400/403 bodies name the real cause (an invalid key, an unsupported region).
       const readHint = mayFallback || response.status === 400 || response.status === 403;
       const errorHint = readHint ? await readCompatibleErrorHint(response, child.signal) : '';
@@ -474,9 +492,12 @@ export async function callProvider<T>(
   };
 
   try {
-    let attempt = await perform('native-schema');
-    if (attempt.failed && attempt.mayFallback && supportsJsonObjectFallback(attempt.body.text)) {
-      attempt = await perform('json-object');
+    const cachedMode = modeKey ? compatibleModes.get(modeKey) : undefined;
+    const preferredMode = cachedMode && cachedMode.expiresAt > Date.now() ? cachedMode.mode : credential.structuredMode;
+    const initialMode = credential.provider === 'compatible' ? preferredMode ?? 'native-schema' : 'native-schema';
+    let attempt = await perform(initialMode);
+    if (attempt.failed && attempt.mayFallback && rejectedOutputMode(initialMode, attempt.body.text)) {
+      attempt = await perform(initialMode === 'native-schema' ? 'json-object' : 'native-schema');
     }
     if (attempt.failed) {
       throw new ProviderRequestError(providerErrorMessage(attempt.response.status, attempt.body.text), attempt.response.status, 'PROVIDER_HTTP_ERROR');
@@ -490,6 +511,11 @@ export async function callProvider<T>(
       throw new ProviderRequestError('模型输出不是完整 JSON，可能已被截断。', 502, 'MODEL_JSON_INVALID');
     }
     const data = task.parse(parsed);
+    if (modeKey) {
+      compatibleModes.delete(modeKey);
+      compatibleModes.set(modeKey, { mode: attempt.mode, expiresAt: Date.now() + COMPATIBLE_MODE_TTL_MS });
+      if (compatibleModes.size > MAX_COMPATIBLE_MODE_ENTRIES) compatibleModes.delete(compatibleModes.keys().next().value!);
+    }
     const latencyMs = Math.max(1, Math.round(performance.now() - startedAt));
     const requestId = upstreamRequestId(attempt.response);
     safeLog({

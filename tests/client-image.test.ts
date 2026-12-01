@@ -99,11 +99,31 @@ describe('client image preparation', () => {
     expect(canvas).toMatchObject({ width: 50, height: 100 });
     expect(createBitmap).toHaveBeenCalledWith(expect.any(File), expect.objectContaining({
       imageOrientation: 'from-image',
-      resizeWidth: 50,
-      resizeHeight: 100,
-      resizeQuality: 'high',
     }));
+    expect(createBitmap.mock.calls[0][1]).not.toHaveProperty('resizeWidth');
     expect(close).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    [6, 'iVBORw0KGgoAAAANSUhEUgAAABAAAAAICAIAAAB/FOjAAAAAGmVYSWZNTQAqAAAACAABARIAAwAAAAEABgAAAAAAANZnS2kAAAAjSURBVHicY/z//z8DKYCJJNUM6BoYGUnU8J+w8yh00qDQAABo8gUN+z8F9AAAAABJRU5ErkJggg=='],
+    [8, 'iVBORw0KGgoAAAANSUhEUgAAABAAAAAICAIAAAB/FOjAAAAAGmVYSWZNTQAqAAAACAABARIAAwAAAAEACAAAAAAAAIZYMDQAAAAjSURBVHicY/z//z8DKYCJJNUM6BoYGUnU8J+w8yh00qDQAABo8gUN+z8F9AAAAABJRU5ErkJggg=='],
+  ] as const)('preserves the natural aspect of a PNG with EXIF orientation %i', async (_orientation, png) => {
+    const decodedSize = { width: 8, height: 16 };
+    const bitmap = vi.fn(async (_file: File, opts: ImageBitmapOptions) => ({
+      width: opts.resizeWidth ?? decodedSize.width, height: opts.resizeHeight ?? decodedSize.height, close: vi.fn(),
+    }));
+    vi.stubGlobal('createImageBitmap', bitmap);
+    const canvas = {
+      width: 0, height: 0,
+      getContext: () => ({ fillRect: vi.fn(), drawImage: vi.fn() }),
+      toBlob: (callback: BlobCallback) => callback(new Blob(['small'], { type: 'image/png' })),
+    };
+    vi.stubGlobal('document', { createElement: () => canvas });
+    vi.stubGlobal('FileReader', FakeFileReader);
+    const file = new File([Buffer.from(png, 'base64')], 'oriented.png', { type: 'image/png' });
+    await expect(inspectFigure(file)).resolves.toMatchObject({ width: 16, height: 8 });
+    await expect(prepareFigure(file)).resolves.toMatchObject({ ...decodedSize, originalWidth: 8, originalHeight: 16 });
+    expect(canvas).toMatchObject(decodedSize);
   });
 
   it('keeps a PNG lossless when it fits the upload budget and falls back to JPEG otherwise', async () => {

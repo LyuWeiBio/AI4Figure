@@ -56,5 +56,8 @@ export function parseCredential(value: unknown, index = 0): ProviderCredential {
     reasoningEffort: normalizeEffort(entry.reasoningEffort),
     contextTokens,
     maxOutputTokens,
+    structuredMode: provider === 'compatible' && (entry.structuredMode === 'native-schema' || entry.structuredMode === 'json-object')
+      ? entry.structuredMode
+      : undefined,
   };
 }

@@ -141,6 +141,48 @@ describe('local production runtime', () => {
     expect(fingerprintSource().digest).toBe(before);
   });
 
+  it('rejects installed RSC version drift even with an unchanged build fingerprint', async () => {
+    const fixture = root();
+    const packages = {
+      '': { dependencies: { 'react-server-dom-webpack': '19.3.1', '@vitejs/plugin-rsc': '0.5.38' } },
+      'node_modules/react-server-dom-webpack': { version: '19.3.1' },
+      'node_modules/@vitejs/plugin-rsc': { version: '0.5.38' },
+      'node_modules/platform-specific': { version: '1.0.0', optional: true },
+      'node_modules/dev-only': { version: '1.0.0', dev: true },
+    };
+    for (const directory of ['scripts', 'dist']) mkdirSync(join(fixture, directory));
+    for (const name of ['build-fingerprint.mjs', 'check-installed-dependencies.mjs', 'check-build-freshness.mjs']) {
+      copyFileSync(join(process.cwd(), 'scripts', name), join(fixture, 'scripts', name));
+    }
+    const writeJson = (file: string, value: object) => writeFileSync(join(fixture, file), JSON.stringify(value));
+    writeJson('package.json', packages['']);
+    writeJson('package-lock.json', { lockfileVersion: 3, packages });
+    const rsc = 'node_modules/react-server-dom-webpack';
+    const plugin = 'node_modules/@vitejs/plugin-rsc';
+    const vendor = `${plugin}/dist/vendor/react-server-dom`;
+    for (const path of [rsc, vendor]) mkdirSync(join(fixture, path), { recursive: true });
+    writeJson(`${plugin}/package.json`, packages[plugin]);
+    const rscManifest = { name: 'react-server-dom-webpack', version: '19.3.1' };
+    writeJson(`${rsc}/package.json`, rscManifest);
+    writeJson(`${vendor}/package.json`, rscManifest);
+    writeFileSync(join(fixture, 'dist', 'server.js'), 'built');
+    const { fingerprintSource, fingerprintDist, manifestPath } = await import(pathToFileURL(join(fixture, 'scripts', 'build-fingerprint.mjs')).href);
+    writeFileSync(manifestPath, JSON.stringify({ version: 2, source: fingerprintSource(), dist: fingerprintDist() }));
+    const check = () => spawnSync(process.execPath, [join(fixture, 'scripts', 'check-build-freshness.mjs')], { encoding: 'utf8' });
+    expect(check().status).toBe(0);
+
+    writeJson(`${rsc}/package.json`, { ...rscManifest, version: '19.2.8' });
+    const stale = check();
+    expect(stale.status).toBe(1);
+    expect(stale.stderr).toMatch(/19\.2\.8.*npm ci/);
+    writeJson(`${rsc}/package.json`, rscManifest);
+
+    writeJson(`${vendor}/package.json`, { ...rscManifest, version: '19.2.8' });
+    const staleBundle = check();
+    expect(staleBundle.status).toBe(1);
+    expect(staleBundle.stderr).toMatch(/内置 React.*19\.2\.8/);
+  });
+
   it('computes the same source fingerprint under different locales', () => {
     const moduleUrl = pathToFileURL(join(process.cwd(), 'scripts', 'build-fingerprint.mjs')).href;
     const source = `const { fingerprintSource } = await import(process.argv[1]); process.stdout.write(fingerprintSource().digest);`;

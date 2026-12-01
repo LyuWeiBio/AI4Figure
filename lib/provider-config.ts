@@ -12,7 +12,7 @@ export const OFFICIAL_PROVIDER_HOSTS: Record<Exclude<ProviderId, 'compatible'>, 
   openai: ['api.openai.com'],
   anthropic: ['api.anthropic.com'],
   gemini: ['generativelanguage.googleapis.com'],
-  kimi: ['api.kimi.com', 'api.moonshot.ai', 'api.moonshot.cn'],
+  kimi: ['api.kimi.com', 'api.kimi.ai', 'api.moonshot.ai', 'api.moonshot.cn'],
 };
 
 const ENDPOINT_SUFFIX: Record<Exclude<ProviderId, 'compatible'>, string> = {

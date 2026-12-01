@@ -1,4 +1,5 @@
 import type { AnalysisStreamEvent, ApiProblem, ConnectionResult, ProviderId } from '../types';
+import { MAX_ANALYSIS_STREAM_BYTES } from '../types';
 import { analysisStreamEventSchema, connectionResultSchema } from '../runtime-schemas';
 
 export class ApiRequestError extends Error {
@@ -149,7 +150,7 @@ export async function consumeAnalysisStream(
       const { done, value } = await readLocal(reader, signal, expectedRequestId || undefined);
       if (done) break;
       receivedBytes += value.byteLength;
-      if (receivedBytes > 2_000_000) {
+      if (receivedBytes > MAX_ANALYSIS_STREAM_BYTES) {
         await reader.cancel();
         throw new ApiRequestError({ code: 'STREAM_TOO_LARGE', message: '服务进度流超过安全上限。' });
       }

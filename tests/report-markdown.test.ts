@@ -44,11 +44,18 @@ function leaves(value: unknown): string[] {
 }
 
 describe('Markdown export', () => {
+  it('keeps an independent candidate distinct from the primary code and identifies its author', () => {
+    const candidate = { language: 'python' as const, provider: 'compatible' as const, model: 'reviewer', code: '# Panel A\nplt.scatter(x,y)' };
+    const markdown = reportToMarkdown({ ...report, review: { ...report.review!, script_candidates: [candidate] } });
+    expect(markdown).toContain('### 独立候选脚本 · Python · compatible / reviewer');
+    expect(markdown).toContain(candidate.code);
+    expect(markdown).toContain(report.reproduction.python_code);
+  });
   it('keeps independent Python and R diagnostics attached to the correct panel', () => {
     const fixture = { ...report, panels: [{ ...report.panels[0], id: 'A', chart_type: '散点图' }],
       reproduction: { ...report.reproduction, python_code: '# Panel A\nax.bar(x,y)', r_code: '# Panel A\npoints(x,y)' } };
     const markdown = reportToMarkdown(fixture);
-    expect(markdown).toContain('| Python | A | 散点图 | 图型可能不符 |');
+    expect(markdown).toContain('| Python | A | 散点图 | 图型或绘图区可能不符 |');
     expect(markdown).toContain('| R | A | 散点图 | 识别到对应图型 |');
     expect(reportToMarkdown(report)).toContain('待人工核对');
   });
@@ -68,7 +75,7 @@ describe('Markdown export', () => {
     const markdown = reportToMarkdown(withChecklist, workspace);
     expect(markdown).toContain('- [x] 样本量\n- [ ] 分组');
     expect(markdown).not.toMatch(/已过期的条目|data:image/);
-    for (const value of ['draft.png', '72 / 100', '参考图与草稿的比例不同', 'A \\| B', 'A 上 B 下', '改为并排', '布局有偏差', '调整间距', '缺少原始数据']) {
+    for (const value of ['draft.png', '72 / 100', '参考图与草稿的比例不同', 'A &#124; B', 'A 上 B 下', '改为并排', '布局有偏差', '调整间距', '缺少原始数据']) {
       expect(markdown).toContain(value);
     }
     expect(reportToMarkdown(withChecklist, { ...workspace, comparison: { ...workspace.comparison, comparison: null } })).not.toContain('## 图像对照');
@@ -80,9 +87,32 @@ describe('Markdown export', () => {
     expect(missing).toEqual([]);
   });
 
+  it('exports model markup and bare addresses as literal, readable text', () => {
+    const code = '# Panel A\nlabel = "H<sub>2</sub> and https://example.invalid/data"';
+    const marked: FigureReport = {
+      ...report,
+      overview: {
+        ...report.overview,
+        title: 'H<sub>2</sub>\r# Additional notes',
+        summary: 'Use [dataset](https://example.invalid/data) or www.example.invalid\n> Quoted wording',
+      },
+      evidence_chain: { ...report.evidence_chain, observations: ['First\n1. A_B & C | D', 'Contact editor@example.invalid'] },
+      reproduction: { ...report.reproduction, python_code: code },
+    };
+    const markdown = reportToMarkdown(marked);
+    expect(markdown).toContain('# H&#60;sub&#62;2&#60;/sub&#62; &#35; Additional notes');
+    expect(markdown).toContain('&#91;dataset&#93;(');
+    expect(markdown).toContain('`www.example.invalid`');
+    expect(markdown).toContain('> &#62; Quoted wording');
+    expect(markdown).toContain('  1&#46; A&#95;B &#38; C &#124; D');
+    expect(markdown).toContain('Contact `editor@example.invalid`');
+    expect(markdownTableCell('A | B\rH<sub>2</sub>')).toBe('A &#124; B<br>H&#60;sub&#62;2&#60;/sub&#62;');
+    expect(markdown).toContain(code);
+  });
+
   it('puts each list under its own heading', () => {
     const markdown = reportToMarkdown(report);
-    const first = (list: string[]) => list[0];
+    const first = (list: string[]) => markdownTableCell(list[0]);
     expect(markdown).toContain(`### 观察\n- ${first(report.evidence_chain.observations)}`);
     expect(markdown).toContain(`### 支持的结论\n- ${first(report.evidence_chain.supported_conclusions)}`);
     expect(markdown).toContain(`### 不支持直接推出的结论\n- ${first(report.evidence_chain.unsupported_conclusions)}`);

@@ -96,8 +96,15 @@ export async function POST(request: Request) {
   bodyRelease();
   bodyContext.dispose();
 
+  const release = inFlight.tryAcquire();
+  if (!release) {
+    context.dispose();
+    return problemResponse({ code: 'SERVER_BUSY', message: '当前验证请求较多，请稍后重试。', requestId: context.id, retryable: true }, 503);
+  }
+
   const retryAfter = limiter.consume(client);
   if (retryAfter !== null) {
+    release();
     context.dispose();
     return problemResponse(
       { code: 'RATE_LIMITED', message: '验证过于频繁，请稍后重试。', requestId: context.id, retryable: true },
@@ -106,18 +113,12 @@ export async function POST(request: Request) {
     );
   }
 
-  const release = inFlight.tryAcquire();
-  if (!release) {
-    context.dispose();
-    return problemResponse({ code: 'SERVER_BUSY', message: '当前验证请求较多，请稍后重试。', requestId: context.id, retryable: true }, 503);
-  }
-
   try {
     const probes = createVisionProbes(2);
     const images = probes.map((probe) => parseImageDataUrl(`data:image/png;base64,${probe.image}`, { maxBytes: 100_000, maxPixels: 10_000, maxSide: 100 }));
     safeLog({ requestId: context.id, event: 'start', task: 'vision_probe', requestBytes: bytes, provider: credential.provider });
     const result = await callProvider(
-      credential,
+      { ...credential, structuredMode: undefined },
       {
         name: 'vision_probe',
         schema: VISION_PROBE_JSON_SCHEMA,

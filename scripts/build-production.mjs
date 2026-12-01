@@ -1,7 +1,7 @@
 import { chmodSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { createBuilder } from 'vite';
 import { fingerprintDist, fingerprintSource, manifestPath, projectRoot } from './build-fingerprint.mjs';
+import { assertInstalledDependencies } from './check-installed-dependencies.mjs';
 import { acquireDistributionLock } from './distribution-lock.mjs';
 import { monitorParentLifecycle } from './parent-lifecycle.mjs';
 
@@ -19,7 +19,9 @@ const originalArgv = process.argv;
 try {
   lock = await acquireDistributionLock(projectRoot, 'build');
   rmSync(manifestPath, { force: true });
+  assertInstalledDependencies();
   const sourceBefore = fingerprintSource();
+  const { createBuilder } = await import('vite');
 
   // Vinext enables its production lifecycle and dotenv loading when it sees
   // the Vite build invocation. Await the build in the process holding the lock.
@@ -28,6 +30,7 @@ try {
   await builder.buildApp();
 
   lock.assertOwned();
+  assertInstalledDependencies();
   const sourceAfter = fingerprintSource();
   if (sourceAfter.digest !== sourceBefore.digest) {
     throw new Error('构建期间源码、配置或依赖锁文件发生变化；已拒绝给产物写入有效指纹，请重新运行 npm run build。');

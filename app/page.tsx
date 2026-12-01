@@ -24,7 +24,7 @@ import {
 } from '@/lib/client/credential-vault';
 import { inspectFigure, prepareFigure } from '@/lib/client/image-pipeline';
 import { createLatestOperationGate } from '@/lib/client/latest-operation';
-import { clearWorkspace, loadWorkspace, resetCorruptWorkspace, saveWorkspace, WORKSPACE_BROADCAST_CHANNEL, WorkspaceConflictError } from '@/lib/client/workspace-store';
+import { clearWorkspace, isWorkspaceReset, loadWorkspace, loadWorkspaceIfChanged, resetCorruptWorkspace, saveWorkspace, WORKSPACE_BROADCAST_CHANNEL, WorkspaceConflictError, WorkspaceResetError, type WorkspaceVersion } from '@/lib/client/workspace-store';
 import type { AnalysisPhase, ComparisonWorkspace, Confidence, ConnectionResult, EvidenceSource, FigurePanel, FigureReport, ModelCredential, ProviderId, ReasoningEffort, ReportTab, WorkspaceRecord } from '@/lib/types';
 
 const REPORT_TABS = [
@@ -48,19 +48,28 @@ const REASONING_OPTIONS: Array<{ value: ReasoningEffort; label: string }> = [
 ];
 
 type CredentialDraft = Omit<Pick<ModelCredential, 'provider' | 'model' | 'endpoint' | 'apiKey' | 'reasoningEffort' | 'contextTokens' | 'maxOutputTokens'>, 'endpoint'> & { endpoint: string };
-type PendingWorkspaceWrite = { record: WorkspaceRecord | null; failureMessage: string; baseRevision: number | null };
+type WorkspaceSnapshot = Awaited<ReturnType<typeof loadWorkspace>>;
+type PendingWorkspaceWrite = { record: WorkspaceRecord | null; failureMessage: string; baseVersion: WorkspaceVersion | null };
 type WorkspaceConflictState = {
   localRecord: WorkspaceRecord | null;
-  authoritativeRecord: WorkspaceRecord | null;
-  authoritativeRevision: number;
   failureMessage: string;
 };
+
+function sameWorkspaceVersion(left: WorkspaceVersion | null, right: WorkspaceVersion | null) {
+  return left?.epoch === right?.epoch && left?.revision === right?.revision;
+}
 
 // Another tab's report must not replace a figure, legend or analysis that is
 // still being prepared here. The tab's workspace revision is left untouched, so
 // a report this tab produces later goes through the normal conflict prompt.
 const CREDENTIAL_STORAGE_RESET_MESSAGE = '浏览器中的本站存储已被重置（例如清除了站点数据）；本页已停用之前的密钥，并改用当前存储中的模型配置。';
+const WORKSPACE_RESET_MESSAGE = '本机报告存储已清除，当前页面已同步。';
 const DEFERRED_REMOTE_WORKSPACE_MESSAGE = '另一个标签页已保存新的分析报告；为保留当前输入与进行中的分析，本页暂未切换。生成本页报告时会请你选择保留哪一份，或刷新后查看。';
+const REPORT_TAB_SESSION_KEY = 'ai4figure-active-report-tab';
+
+function clearReportTabPreference() {
+  try { window.sessionStorage.removeItem(REPORT_TAB_SESSION_KEY); } catch { /* optional preference */ }
+}
 
 function downloadTextFile(content: string, filename: string, type = 'text/plain;charset=utf-8') {
   const url = URL.createObjectURL(new Blob([content], { type }));
@@ -99,7 +108,7 @@ function credentialFingerprint(credential: ModelCredential) {
   return JSON.stringify([
     credential.id, credential.label, credential.provider, credential.model, credential.endpoint,
     credential.apiKey, credential.reasoningEffort, credential.contextTokens, credential.maxOutputTokens,
-    credential.keyHint, credential.secretPersistence, credential.verifiedAt, credential.verifiedLatencyMs,
+    credential.keyHint, credential.secretPersistence, credential.verifiedAt, credential.verifiedLatencyMs, credential.structuredMode,
     credential.createdAt, credential.updatedAt,
   ]);
 }
@@ -328,6 +337,7 @@ function CredentialSettings({
         ...unverifiedCredential,
         verifiedAt: verification.checkedAt,
         verifiedLatencyMs: verification.latencyMs,
+        structuredMode: draft.provider === 'compatible' ? verification.capabilities.structuredMode : undefined,
       };
       const committed = await onCommit(credential, editingId ? editingUpdatedAt : undefined);
       if (!committed.ok) throw new Error(committed.reason === 'deleted' ? '配置已被删除，验证结果不会重新插回。' : committed.reason === 'conflict' ? '配置已在验证期间发生变化，请重新编辑后保存。' : committed.reason === 'limit' ? '模型配置已达到容量上限：会话与长期配置各最多 20 个。' : '浏览器拒绝保存配置，请检查隐私设置或本机存储空间。');
@@ -498,6 +508,7 @@ function Intake({
   const [previewUrl, setPreviewUrl] = useState('');
   const [legend, setLegend] = useState('');
   const [reviewMode, setReviewMode] = useState(false);
+  const [evidenceReview, setEvidenceReview] = useState(false);
   const [reviewIds, setReviewIds] = useState<string[]>([]);
   const [selecting, setSelecting] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
@@ -617,6 +628,7 @@ function Intake({
         headers: { 'Content-Type': 'application/json', 'X-Request-Id': requestId },
         body: JSON.stringify({
           credentials: requestCredentials,
+          ...(reviewMode && evidenceReview ? { reviewStrategy: 'evidence' } : {}),
           legend,
           image: prepared.dataUrl,
         }),
@@ -701,7 +713,22 @@ function Intake({
             <button className="empty-model-button" type="button" onClick={onOpenSettings}><b>＋</b><span><strong>添加第一个模型配置</strong><small>支持 OpenAI、Claude、Gemini、Kimi 与兼容端点</small></span></button>
           )}
           {selected && <div className="selected-model-meta"><span className={`provider-dot provider-${selected.provider}`} />{PROVIDERS[selected.provider].label}<b>{selected.keyHint}</b></div>}
-          {reviewMode && credentials.length > 1 && <div className="review-model-list"><p>再选择 1–2 个模型进行交叉核对：</p>{credentials.filter((item) => item.id !== selectedCredential).map((credential) => { const active = reviewIds.includes(credential.id); return <button type="button" disabled={analyzing} aria-pressed={active} className={active ? 'active' : ''} onClick={() => toggleReviewCredential(credential.id)} key={credential.id}><i>{active ? '✓' : '+'}</i><span><strong>{credential.label}</strong><small>{credential.model}</small></span></button>; })}<small>每个模型会分别分析；失败模型不会丢弃其他已完成结果。</small></div>}
+          {reviewMode && credentials.length > 1 && (
+            <div className="review-model-list">
+              <p>再选择 1–2 个模型进行交叉核对</p>
+              {credentials.filter((item) => item.id !== selectedCredential).map((credential) => {
+                const active = reviewIds.includes(credential.id);
+                return <button type="button" disabled={analyzing} aria-pressed={active} className={active ? 'active' : ''} onClick={() => toggleReviewCredential(credential.id)} key={credential.id}>
+                  <i>{active ? '✓' : '+'}</i><span><strong>{credential.label}</strong><small>{credential.model}</small></span>
+                </button>;
+              })}
+              <label className="evidence-review-option">
+                <input type="checkbox" disabled={analyzing} checked={evidenceReview} onChange={(event) => setEvidenceReview(event.target.checked)} />
+                轻量复核
+              </label>
+              <small>{evidenceReview ? '复核模型只整理逐面板证据，主模型负责完整报告与代码。' : '每个模型独立生成完整报告与代码，再由主模型综合。'}</small>
+            </div>
+          )}
         </div>
 
         <div className="evidence-key"><span><i className="dot visible" />截图可见</span><span><i className="dot explicit" />Legend 明示</span><span><i className="dot inferred" />模型推断</span><span><i className="dot pending" />待确认</span></div>
@@ -720,6 +747,7 @@ function PanelCard({ panel }: { panel: FigurePanel }) {
   return (
     <article className="panel-card">
       <header><span className="panel-letter">{panel.id}</span><div><small>图表类型</small><h3>{panel.chart_type}</h3></div><ConfidenceBadge value={panel.confidence} /></header>
+      {panel.source_panel_ids?.length && (panel.source_panel_ids.length > 1 || panel.source_panel_ids[0] !== panel.id) && <p>包含原图面板 {panel.source_panel_ids.join('、')}</p>}
       <p className="panel-purpose">{panel.purpose}</p>
       <div className="panel-finding"><span>主要发现</span><p>{panel.finding}</p></div>
       <div className="panel-grid"><div><h4>可见元素</h4><BulletList items={panel.visible_elements} /></div><div><h4>视觉编码</h4><BulletList items={panel.encodings} /></div><div><h4>输入数据</h4><BulletList items={panel.input_data} /></div><div><h4>方法路径</h4><BulletList items={panel.methods} /></div></div>
@@ -733,6 +761,7 @@ function ReproductionReview({
   referenceImage,
   credentials,
   originalCredentialId,
+  reportMeta,
   defaultCredentialId,
   credentialReady,
   canUseCredentials,
@@ -743,6 +772,7 @@ function ReproductionReview({
   referenceImage: string;
   credentials: ModelCredential[];
   originalCredentialId: string;
+  reportMeta: FigureReport['meta'];
   defaultCredentialId: string;
   credentialReady: boolean;
   canUseCredentials: () => boolean;
@@ -755,7 +785,8 @@ function ReproductionReview({
   // Session keys end with the tab and re-added keys get new IDs, so the model
   // that wrote the report may be gone. The user then picks another saved
   // model explicitly; the label below always names the model that will run.
-  const originalAvailable = credentials.some((item) => item.id === originalCredentialId);
+  const originalAvailable = credentials.some((item) => item.id === originalCredentialId
+    && item.provider === reportMeta.provider && item.model === reportMeta.model);
   const comparisonCredentialId = credentials.some((item) => item.id === chosenCredentialId)
     ? chosenCredentialId
     : originalAvailable
@@ -874,6 +905,8 @@ function ReproductionReview({
   };
 
   const cancel = () => requestRef.current?.abort();
+  const scored = value.comparison?.dimensions.filter((dimension) => dimension.score !== null).length;
+  const comparisonMeta = value.comparison?.meta;
 
   return (
     <div className="reproduction-review" aria-busy={loading || preparing}>
@@ -883,16 +916,23 @@ function ReproductionReview({
         <article className={!value.candidateImage ? 'empty' : ''}><header><span>复现图</span><strong>{value.candidateName || '当前版本'}</strong></header>{value.candidateImage ? <img src={value.candidateImage} alt="待比对的复现 Figure" /> : <button type="button" disabled={preparing || loading} onClick={() => inputRef.current?.click()}><b>＋</b><span>{preparing ? '正在处理图片…' : '上传复现图'}</span><small>PNG、JPG、WEBP</small></button>}<input ref={inputRef} type="file" accept="image/png,image/jpeg,image/webp" disabled={preparing || loading} hidden onChange={(event) => { void chooseCandidate(event.target.files?.[0]); event.target.value = ''; }} />{value.candidateImage && <button className="replace-candidate" type="button" disabled={preparing || loading} onClick={() => inputRef.current?.click()}>更换图片</button>}</article>
       </div>
       {error && <div className="analysis-error" role="alert">{error}</div>}
-      {credentials.length > 0 && <label className="compare-model-picker"><span>对照模型</span><div className="select-wrap"><select value={comparisonCredentialId} disabled={loading || preparing} onChange={(event) => setChosenCredentialId(event.target.value)}>{credentials.map((item) => <option value={item.id} key={item.id}>{item.label} · {item.model}{item.id === originalCredentialId ? '（生成本报告的模型）' : ''}</option>)}</select><span aria-hidden="true">⌄</span></div></label>}
+      {credentials.length > 0 && <label className="compare-model-picker"><span>对照模型</span><div className="select-wrap"><select value={comparisonCredentialId} disabled={loading || preparing} onChange={(event) => setChosenCredentialId(event.target.value)}>{credentials.map((item) => <option value={item.id} key={item.id}>{item.label} · {item.model}{originalAvailable && item.id === originalCredentialId ? '（生成本报告的模型）' : ''}</option>)}</select><span aria-hidden="true">⌄</span></div></label>}
       {!originalAvailable && (credentials.length
-        ? <p className="control-note compare-model-note">生成本报告时使用的模型配置已删除或会话已结束；对照将使用上方所选模型，请确认后再开始。</p>
+        ? <p className="control-note compare-model-note">原报告由 {reportMeta.provider} / {reportMeta.model} 生成，其原配置已更改或不可用。本次对照将使用上方所选模型。</p>
         : <div className="analysis-error" role="alert">没有可用的模型配置：生成本报告时使用的配置已删除、会话密钥已过期或端点需要修复。请在模型设置中添加后再对照。</div>)}
       {phaseMessage && <div className="analysis-stage" role="status" aria-live="polite"><span>{phaseMessage}</span></div>}
       <div className="compare-actions"><button className="compare-button" type="button" disabled={!value.candidateImage || loading || preparing || !credential?.endpoint || !credentialReady} onClick={compare}>{loading ? <><i className="spinner" /> 正在比较两张图片…</> : !credentialReady ? '正在核对模型配置' : '开始对照'}</button>{loading && <button className="cancel-analysis" type="button" onClick={cancel}>取消对照</button>}</div>
 
       {value.comparison && <div className="comparison-results">
-        <section className="score-hero"><div className="score-ring"><strong>{value.comparison.overall_score}</strong><span>/ 100</span></div><div><span>模型估计分</span><h2>视觉差异概览</h2><p>{value.comparison.summary} 该分数仅用于排列修改优先级，不是客观测量结果。</p></div></section>
-        <section className="report-section"><div className="section-kicker">分项结果</div><h2>逐项对照</h2><div className="dimension-table">{value.comparison.dimensions.map((dimension, index) => <div key={index}><div className="dimension-score"><strong>{dimension.score}</strong><span>{dimension.name}</span><i><b style={{ width: `${dimension.score}%` }} /></i></div><div><span>参考图</span><p>{dimension.reference}</p></div><div><span>当前复现图</span><p>{dimension.candidate}</p></div><div className="dimension-fix"><span>{dimension.priority}优先级 · 修改建议</span><p>{dimension.fix}</p></div></div>)}</div></section>
+        <section className="score-hero"><div className="score-ring"><strong>{value.comparison.overall_score ?? '—'}</strong><span>{value.comparison.overall_score === null ? '覆盖不足' : '/ 100'}</span></div><div><span>{comparisonMeta ? `已评分 ${scored} / ${value.comparison.dimensions.length} 项` : '历史评分 · 覆盖范围未记录'}</span><h2>视觉差异概览</h2><p>{value.comparison.summary} 评分用于安排修改顺序。{comparisonMeta && '各项均可判断时，以分项平均值作为总分。'}</p></div></section>
+        {comparisonMeta ? <details className="comparison-provenance">
+          <summary>评分来源 · {comparisonMeta.provider} / {comparisonMeta.model}</summary>
+          <p>评分时间 <time dateTime={comparisonMeta.generated_at}>{comparisonMeta.generated_at}</time></p>
+          <p>对照提示词版本 <code>{comparisonMeta.prompt_version}</code></p>
+          <p>参考图 SHA-256 <code>{comparisonMeta.reference_sha256}</code></p>
+          <p>复现图 SHA-256 <code>{comparisonMeta.candidate_sha256}</code></p>
+        </details> : <p>本次历史评分未记录对照模型和图片摘要。</p>}
+        <section className="report-section"><div className="section-kicker">分项结果</div><h2>逐项对照</h2><div className="dimension-table">{value.comparison.dimensions.map((dimension, index) => <div key={index}><div className="dimension-score"><strong>{dimension.score ?? '待判断'}</strong><span>{dimension.name}</span>{dimension.score !== null && <i><b style={{ width: `${dimension.score}%` }} /></i>}</div><div><span>参考图</span><p>{dimension.reference}</p></div><div><span>当前复现图</span><p>{dimension.candidate}</p></div><div className="dimension-fix"><span>{dimension.priority}优先级 · 修改建议</span><p>{dimension.fix}</p></div></div>)}</div></section>
         <div className="content-grid two-column"><section className="report-section"><div className="section-kicker">优先处理</div><h2>优先修正项</h2><BulletList items={value.comparison.blocking_issues} tone="caution" /></section><section className="report-section"><div className="section-kicker">修改顺序</div><h2>下一轮修改顺序</h2><ol className="numbered-list">{value.comparison.next_iteration.map((item, index) => <li key={index}><span>{String(index + 1).padStart(2, '0')}</span><p>{item}</p></li>)}</ol></section></div>
         <section className="comparison-limit"><strong>结果说明</strong><p>{value.comparison.limitations.join('；')}</p></section>
       </div>}
@@ -901,8 +941,20 @@ function ReproductionReview({
 }
 
 function ReportWorkspace({ workspace, credentials, defaultCredentialId, credentialReady, canUseCredentials, credentialEpoch, onWorkspaceChange, onNew, onSettings }: { workspace: WorkspaceRecord; credentials: ModelCredential[]; defaultCredentialId: string; credentialReady: boolean; canUseCredentials: () => boolean; credentialEpoch: number; onWorkspaceChange: (patch: Partial<WorkspaceRecord>) => void; onNew: () => void; onSettings: () => void }) {
-  const { report, referenceImage: previewUrl, activeTab: tab } = workspace;
+  const { report, referenceImage: previewUrl } = workspace;
+  const reportIdentity = report.meta.generated_at;
+  const [tab, setTabState] = useState<ReportTab>(() => {
+    try {
+      const saved = JSON.parse(window.sessionStorage.getItem(REPORT_TAB_SESSION_KEY) ?? 'null');
+      if (saved?.report === reportIdentity) {
+        const selected = REPORT_TABS.find((item) => item.id === saved.tab);
+        if (selected) return selected.id;
+      }
+    } catch { /* fall back to the legacy report preference */ }
+    return workspace.activeTab;
+  });
   const [codeLanguage, setCodeLanguage] = useState<'python' | 'r'>('python');
+  const scriptCandidate = report.review?.script_candidates?.find((item) => item.language === codeLanguage);
   const [copyState, setCopyState] = useState('复制完整分析');
   const [promptCopyState, setPromptCopyState] = useState('复制文本');
   const [codeCopyState, setCodeCopyState] = useState('复制代码');
@@ -911,7 +963,12 @@ function ReportWorkspace({ workspace, credentials, defaultCredentialId, credenti
     onWorkspaceChange({ ...patch, updatedAt: new Date().toISOString() });
   };
 
-  const setTab = (next: ReportTab) => updateWorkspace({ activeTab: next });
+  const setTab = (next: ReportTab) => {
+    setTabState(next);
+    try {
+      window.sessionStorage.setItem(REPORT_TAB_SESSION_KEY, JSON.stringify({ report: reportIdentity, tab: next }));
+    } catch { /* navigation is always available */ }
+  };
   // In-content shortcuts unmount the focused button; follow it with focus.
   const goToTab = (next: ReportTab) => {
     setTab(next);
@@ -1052,6 +1109,13 @@ function ReportWorkspace({ workspace, credentials, defaultCredentialId, credenti
                 <PanelCodeCheck key={codeLanguage + report.meta.generated_at} report={report} language={codeLanguage} />
                 <p className="untrusted-code-note" role="note"><strong>未经审查的模型生成代码</strong>可能含错误或被图片、legend 中的文字诱导出的恶意语句；运行前请逐行审阅，并在隔离环境中执行。</p>
                 <pre><code>{codeLanguage === 'python' ? report.reproduction.python_code : report.reproduction.r_code}</code></pre>
+                {scriptCandidate && <details className="script-candidate">
+                  <summary>查看独立候选脚本 · {scriptCandidate.provider} / {scriptCandidate.model}</summary>
+                  <p>请对照原图核对候选脚本的面板、数据字段和绘图参数，再渲染检查。</p>
+                  <button type="button" onClick={() => downloadTextFile(scriptCandidate.code,
+                    codeLanguage === 'python' ? 'figure-candidate.py' : 'figure-candidate.R')}>下载候选脚本</button>
+                  <pre><code>{scriptCandidate.code}</code></pre>
+                </details>}
                 <p className="export-spec"><strong>导出规格</strong>{report.reproduction.export_spec}</p>
               </section>
               <section className="report-section"><div className="section-kicker">准备清单</div><h2>最小复现清单</h2><div className="checklist">{[...new Set(report.minimum_checklist)].map((item) => <label key={item}><input type="checkbox" checked={workspace.checkedItems.includes(item)} onChange={(event) => updateWorkspace({ checkedItems: event.target.checked ? [...new Set([...workspace.checkedItems, item])] : workspace.checkedItems.filter((entry) => entry !== item) })} /><span>{item}</span></label>)}</div></section>
@@ -1081,7 +1145,7 @@ function ReportWorkspace({ workspace, credentials, defaultCredentialId, credenti
           )}
 
           {/* Stays mounted while hidden: unmounting would abort a running comparison whenever the user (or another tab) switches report tabs. */}
-          <div hidden={tab !== 'compare'}><ReproductionReview key={report.meta.generated_at} referenceImage={previewUrl} credentials={credentials} originalCredentialId={workspace.credentialId} defaultCredentialId={defaultCredentialId} credentialReady={credentialReady} canUseCredentials={canUseCredentials} credentialEpoch={credentialEpoch} value={workspace.comparison} onChange={(comparison) => updateWorkspace({ comparison })} /></div>
+          <div hidden={tab !== 'compare'}><ReproductionReview key={report.meta.generated_at} referenceImage={previewUrl} credentials={credentials} originalCredentialId={workspace.credentialId} reportMeta={report.meta} defaultCredentialId={defaultCredentialId} credentialReady={credentialReady} canUseCredentials={canUseCredentials} credentialEpoch={credentialEpoch} value={workspace.comparison} onChange={(comparison) => updateWorkspace({ comparison })} /></div>
         </div>
       </div>
     </main>
@@ -1098,6 +1162,7 @@ export default function Home() {
   const [credentialHydrated, setCredentialHydrated] = useState(false);
   const [workspaceConflict, setWorkspaceConflict] = useState<WorkspaceConflictState | null>(null);
   const [workspaceConflictBusy, setWorkspaceConflictBusy] = useState(false);
+  const [workspaceResetGeneration, setWorkspaceResetGeneration] = useState(0);
   const credentialsRef = useRef<ModelCredential[]>([]);
   const selectedCredentialRef = useRef('');
   const vaultRevisionRef = useRef(0);
@@ -1107,10 +1172,11 @@ export default function Home() {
   const credentialSelectionDrainActiveRef = useRef(false);
   const initialCredentialLoadPendingRef = useRef(true);
   const intakeDraftActiveRef = useRef(false);
-  const deferredWorkspaceRevisionRef = useRef(0);
+  const deferredWorkspaceVersionRef = useRef<WorkspaceVersion | null>(null);
   const focusReportTitleRef = useRef(false);
   const workspaceRef = useRef<WorkspaceRecord | null>(null);
-  const workspaceRevisionRef = useRef(0);
+  const workspaceVersionRef = useRef<WorkspaceVersion | null>(null);
+  const workspaceResetGenerationRef = useRef(0);
   const workspaceMutationRef = useRef(0);
   const workspaceHydratedRef = useRef(false);
   const pendingWorkspaceWriteRef = useRef<PendingWorkspaceWrite | null>(null);
@@ -1127,9 +1193,9 @@ export default function Home() {
   }, []);
   // Announce each deferred remote revision once; the periodic reconcile would
   // otherwise repost it every 15 s over credential lock and error notices.
-  const deferRemoteWorkspace = useCallback((revision: number) => {
-    if (revision === deferredWorkspaceRevisionRef.current) return;
-    deferredWorkspaceRevisionRef.current = revision;
+  const deferRemoteWorkspace = useCallback((version: WorkspaceVersion) => {
+    if (sameWorkspaceVersion(version, deferredWorkspaceVersionRef.current)) return;
+    deferredWorkspaceVersionRef.current = version;
     setLoadError(DEFERRED_REMOTE_WORKSPACE_MESSAGE);
   }, []);
 
@@ -1341,11 +1407,33 @@ export default function Home() {
     void drainCredentialSelections();
   }, [persistCredentials]);
 
-  const presentWorkspaceConflict = useCallback((pending: PendingWorkspaceWrite, authoritative: Awaited<ReturnType<typeof loadWorkspace>>) => {
+  const applyWorkspaceReset = useCallback((authoritative: WorkspaceSnapshot | null) => {
+    workspaceVersionRef.current = authoritative?.version ?? null;
+    workspaceHydratedRef.current = authoritative !== null;
+    pendingWorkspaceWriteRef.current = null;
+    deferredWorkspaceVersionRef.current = null;
+    workspaceConflictRecoveryRef.current = false;
+    workspaceConflictGenerationRef.current += 1;
+    workspaceConflictRef.current = null;
+    workspaceMutationRef.current += 1;
+    intakeDraftActiveRef.current = false;
+    focusReportTitleRef.current = false;
+    workspaceRef.current = authoritative?.record ?? null;
+    clearReportTabPreference();
+    setWorkspaceResetGeneration(++workspaceResetGenerationRef.current);
+    setWorkspaceConflict(null);
+    setWorkspace(workspaceRef.current);
+    setLoadError(WORKSPACE_RESET_MESSAGE);
+  }, []);
+
+  const presentWorkspaceConflict = useCallback((pending: PendingWorkspaceWrite, authoritative: WorkspaceSnapshot) => {
+    if (isWorkspaceReset(pending.baseVersion ?? workspaceVersionRef.current, authoritative.version)) {
+      applyWorkspaceReset(authoritative);
+      return;
+    }
+    workspaceVersionRef.current = authoritative.version;
     const conflict: WorkspaceConflictState = {
       localRecord: pending.record,
-      authoritativeRecord: authoritative.record,
-      authoritativeRevision: authoritative.revision,
       failureMessage: pending.failureMessage,
     };
     workspaceConflictRecoveryRef.current = false;
@@ -1355,7 +1443,7 @@ export default function Home() {
     workspaceHydratedRef.current = false;
     setWorkspaceConflict(conflict);
     setLoadError('检测到本页与另一标签页同时修改工作区。两份内容都已保留，请选择要采用的版本。');
-  }, []);
+  }, [applyWorkspaceReset]);
 
   const startWorkspaceStoragePump = useCallback(() => {
     if (workspaceConflictRef.current || workspaceDrainActiveRef.current) return;
@@ -1365,26 +1453,35 @@ export default function Home() {
       let retryBlocked = false;
       try {
         if (!workspaceHydratedRef.current) {
-          let restored: Awaited<ReturnType<typeof loadWorkspace>>;
+          let restored: WorkspaceSnapshot;
           let recovered = false;
+          const deferred = intakeDraftActiveRef.current && !workspaceRef.current
+            && !pendingWorkspaceWriteRef.current && !workspaceConflictRecoveryRef.current
+            ? deferredWorkspaceVersionRef.current : null;
           try {
-            restored = await loadWorkspace();
+            const snapshot = deferred ? await loadWorkspaceIfChanged(deferred) : await loadWorkspace();
+            if (!snapshot) return;
+            restored = snapshot;
           } catch {
             await resetCorruptWorkspace();
             restored = await loadWorkspace();
             recovered = true;
           }
-          if (restored.record && !workspaceRef.current && !pendingWorkspaceWriteRef.current
-            && !workspaceConflictRecoveryRef.current && intakeDraftActiveRef.current) {
-            deferRemoteWorkspace(restored.revision);
+          if (isWorkspaceReset(workspaceVersionRef.current ?? deferred, restored.version)) {
+            applyWorkspaceReset(restored);
             return;
           }
-          workspaceRevisionRef.current = restored.revision;
+          if (restored.record && !workspaceRef.current && !pendingWorkspaceWriteRef.current
+            && !workspaceConflictRecoveryRef.current && intakeDraftActiveRef.current) {
+            deferRemoteWorkspace(restored.version);
+            return;
+          }
+          workspaceVersionRef.current = restored.version;
           workspaceHydratedRef.current = true;
           const queued = pendingWorkspaceWriteRef.current;
-          const staleQueuedBase = queued !== null && (queued.baseRevision === null
-            ? restored.revision !== 0 || restored.record !== null
-            : queued.baseRevision !== restored.revision);
+          const staleQueuedBase = queued !== null && (queued.baseVersion === null
+            ? restored.version.revision !== 0 || restored.record !== null
+            : !sameWorkspaceVersion(queued.baseVersion, restored.version));
           if (workspaceConflictRecoveryRef.current || staleQueuedBase) {
             if (queued) presentWorkspaceConflict(queued, restored);
             else {
@@ -1394,7 +1491,7 @@ export default function Home() {
               setWorkspace(restored.record);
             }
           } else {
-            if (queued?.baseRevision === null) queued.baseRevision = restored.revision;
+            if (queued?.baseVersion === null) queued.baseVersion = restored.version;
             if (!queued && workspaceMutationRef.current === loadMutation) {
               workspaceMutationRef.current += 1;
               workspaceRef.current = restored.record;
@@ -1406,27 +1503,37 @@ export default function Home() {
         }
         while (pendingWorkspaceWriteRef.current) {
           const pending = pendingWorkspaceWriteRef.current;
+          const startedResetGeneration = workspaceResetGenerationRef.current;
           pendingWorkspaceWriteRef.current = null;
           try {
-            if (pending.baseRevision === null || pending.baseRevision !== workspaceRevisionRef.current) {
+            if (!pending.baseVersion || !sameWorkspaceVersion(pending.baseVersion, workspaceVersionRef.current)) {
               const authoritative = await loadWorkspace();
-              workspaceRevisionRef.current = authoritative.revision;
-              presentWorkspaceConflict(pendingWorkspaceWriteRef.current ?? pending, authoritative);
+              if (workspaceResetGenerationRef.current === startedResetGeneration) {
+                presentWorkspaceConflict(pendingWorkspaceWriteRef.current ?? pending, authoritative);
+              }
               break;
             }
-            const committedRevision = pending.record
-              ? await saveWorkspace(pending.record, workspaceRevisionRef.current)
-              : await clearWorkspace(workspaceRevisionRef.current);
-            workspaceRevisionRef.current = committedRevision;
+            const committedVersion = pending.record
+              ? await saveWorkspace(pending.record, pending.baseVersion)
+              : await clearWorkspace(pending.baseVersion);
+            if (workspaceResetGenerationRef.current !== startedResetGeneration) break;
+            workspaceVersionRef.current = committedVersion;
             const nextPending = pendingWorkspaceWriteRef.current as PendingWorkspaceWrite | null;
-            if (nextPending?.baseRevision === pending.baseRevision) nextPending.baseRevision = committedRevision;
+            if (nextPending && sameWorkspaceVersion(nextPending.baseVersion, pending.baseVersion)) nextPending.baseVersion = committedVersion;
           } catch (error) {
+            if (workspaceResetGenerationRef.current !== startedResetGeneration) break;
             if (error instanceof WorkspaceConflictError) {
               try {
                 const authoritative = await loadWorkspace();
-                workspaceRevisionRef.current = authoritative.revision;
-                presentWorkspaceConflict(pendingWorkspaceWriteRef.current ?? pending, authoritative);
+                if (workspaceResetGenerationRef.current === startedResetGeneration) {
+                  presentWorkspaceConflict(pendingWorkspaceWriteRef.current ?? pending, authoritative);
+                }
               } catch {
+                if (workspaceResetGenerationRef.current !== startedResetGeneration) break;
+                if (error instanceof WorkspaceResetError) {
+                  applyWorkspaceReset(null);
+                  break;
+                }
                 if (!pendingWorkspaceWriteRef.current) pendingWorkspaceWriteRef.current = pending;
                 workspaceConflictRecoveryRef.current = true;
                 workspaceHydratedRef.current = false;
@@ -1458,7 +1565,7 @@ export default function Home() {
       }
     };
     void pumpWorkspaceStorage();
-  }, [deferRemoteWorkspace, presentWorkspaceConflict]);
+  }, [applyWorkspaceReset, deferRemoteWorkspace, presentWorkspaceConflict]);
 
   const scheduleWorkspaceWrite = useCallback((record: WorkspaceRecord | null, failureMessage: string) => {
     const conflict = workspaceConflictRef.current;
@@ -1474,7 +1581,7 @@ export default function Home() {
     pendingWorkspaceWriteRef.current = {
       record,
       failureMessage,
-      baseRevision: existing?.baseRevision ?? (workspaceHydratedRef.current ? workspaceRevisionRef.current : null),
+      baseVersion: existing?.baseVersion ?? workspaceVersionRef.current,
     };
     startWorkspaceStoragePump();
   }, [startWorkspaceStoragePump]);
@@ -1489,6 +1596,10 @@ export default function Home() {
       const authoritative = await loadWorkspace();
       const conflict = workspaceConflictRef.current;
       if (!conflict) return;
+      if (isWorkspaceReset(workspaceVersionRef.current, authoritative.version)) {
+        applyWorkspaceReset(authoritative);
+        return;
+      }
       if (workspaceConflictGenerationRef.current !== startedGeneration || workspaceMutationRef.current !== startedMutation) {
         setLoadError('选择期间本页工作区又发生了变化；最新改动仍保留，请重新确认要采用的版本。');
         return;
@@ -1498,7 +1609,7 @@ export default function Home() {
       workspaceConflictRecoveryRef.current = false;
       pendingWorkspaceWriteRef.current = null;
       setWorkspaceConflict(null);
-      workspaceRevisionRef.current = authoritative.revision;
+      workspaceVersionRef.current = authoritative.version;
       workspaceHydratedRef.current = true;
       workspaceMutationRef.current += 1;
       if (choice === 'authoritative') {
@@ -1512,7 +1623,7 @@ export default function Home() {
       pendingWorkspaceWriteRef.current = {
         record: conflict.localRecord,
         failureMessage: conflict.failureMessage,
-        baseRevision: authoritative.revision,
+        baseVersion: authoritative.version,
       };
       setLoadError('已选择保留本页工作区，正在基于最新 revision 提交；若版本再次变化会重新请求确认。');
       startWorkspaceStoragePump();
@@ -1522,7 +1633,7 @@ export default function Home() {
       workspaceConflictBusyRef.current = false;
       setWorkspaceConflictBusy(false);
     }
-  }, [startWorkspaceStoragePump]);
+  }, [applyWorkspaceReset, startWorkspaceStoragePump]);
 
   useEffect(() => {
     let active = true;
@@ -1713,67 +1824,36 @@ export default function Home() {
   useEffect(() => {
     let active = true;
     let channel: BroadcastChannel | null = null;
-    const onRevision = (event: MessageEvent<{ revision?: unknown }>) => {
-      const revision = Number(event.data?.revision);
-      if (!Number.isSafeInteger(revision) || revision <= workspaceRevisionRef.current) return;
-      if (workspaceConflictRef.current) {
-        setLoadError('冲突等待选择期间，另一标签页又更新了工作区；选择时会重新读取其最新版本。');
-        return;
-      }
-      if (workspaceDrainActiveRef.current || pendingWorkspaceWriteRef.current) {
-        setLoadError('另一个标签页已更新工作区；当前未保存改动已停止同步，请刷新后选择要保留的版本。');
-        return;
-      }
-      const mutation = workspaceMutationRef.current;
-      void loadWorkspace().then((restored) => {
-        if (!active || restored.revision < revision || workspaceMutationRef.current !== mutation || workspaceDrainActiveRef.current || pendingWorkspaceWriteRef.current) return;
-        if (restored.record && !workspaceRef.current && intakeDraftActiveRef.current) {
-          deferRemoteWorkspace(restored.revision);
-          return;
-        }
-        workspaceRevisionRef.current = restored.revision;
-        workspaceHydratedRef.current = true;
-        workspaceMutationRef.current += 1;
-        workspaceRef.current = restored.record;
-        setWorkspace(restored.record);
-        setLoadError(restored.record ? '另一个标签页已更新工作区，当前页面已同步。' : '另一个标签页已清除工作区，当前页面已同步。');
-      }).catch(() => {
-        if (active) {
-          workspaceHydratedRef.current = false;
-          setLoadError('另一个标签页更新了工作区，但当前页面无法读取新版本；恢复本机存储前不会继续写入。');
-        }
-      });
-    };
-    try {
-      if (typeof BroadcastChannel !== 'undefined') {
-        channel = new BroadcastChannel(WORKSPACE_BROADCAST_CHANNEL);
-        channel.onmessage = onRevision;
-      }
-    } catch {
-      channel = null;
-    }
     let reconcileActive = false;
     const reconcileWorkspace = () => {
-      if (!active) return;
-      if (workspaceConflictRef.current) return;
-      if (!workspaceHydratedRef.current) {
+      if (!active || reconcileActive) return;
+      if (!workspaceHydratedRef.current && !workspaceConflictRef.current && !workspaceDrainActiveRef.current) {
         startWorkspaceStoragePump();
         return;
       }
-      if (reconcileActive || workspaceDrainActiveRef.current || pendingWorkspaceWriteRef.current) return;
+      const observedVersion = workspaceVersionRef.current;
+      if (!observedVersion) return;
       reconcileActive = true;
       const mutation = workspaceMutationRef.current;
-      void loadWorkspace().then((restored) => {
-        if (!active
-          || restored.revision <= workspaceRevisionRef.current
+      const deferred = deferredWorkspaceVersionRef.current;
+      const known = !workspaceRef.current && intakeDraftActiveRef.current && deferred?.epoch === observedVersion.epoch
+        && deferred.revision > observedVersion.revision ? deferred : observedVersion;
+      void loadWorkspaceIfChanged(known).then((restored) => {
+        if (!restored || !active || !sameWorkspaceVersion(workspaceVersionRef.current, observedVersion)) return;
+        if (isWorkspaceReset(observedVersion, restored.version)) {
+          applyWorkspaceReset(restored);
+          return;
+        }
+        if (restored.version.revision <= observedVersion.revision
           || workspaceMutationRef.current !== mutation
+          || workspaceConflictRef.current
           || workspaceDrainActiveRef.current
           || pendingWorkspaceWriteRef.current) return;
         if (restored.record && !workspaceRef.current && intakeDraftActiveRef.current) {
-          deferRemoteWorkspace(restored.revision);
+          deferRemoteWorkspace(restored.version);
           return;
         }
-        workspaceRevisionRef.current = restored.revision;
+        workspaceVersionRef.current = restored.version;
         workspaceHydratedRef.current = true;
         workspaceMutationRef.current += 1;
         workspaceRef.current = restored.record;
@@ -1785,6 +1865,14 @@ export default function Home() {
         reconcileActive = false;
       });
     };
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        channel = new BroadcastChannel(WORKSPACE_BROADCAST_CHANNEL);
+        channel.onmessage = reconcileWorkspace;
+      }
+    } catch {
+      channel = null;
+    }
     const onVisibility = () => {
       if (document.visibilityState === 'visible') reconcileWorkspace();
     };
@@ -1800,7 +1888,7 @@ export default function Home() {
       document.removeEventListener('visibilitychange', onVisibility);
       channel?.close();
     };
-  }, [deferRemoteWorkspace, startWorkspaceStoragePump]);
+  }, [applyWorkspaceReset, deferRemoteWorkspace, startWorkspaceStoragePump]);
 
   const handleReport = (nextReport: FigureReport, previewUrl: string, credentialId: string) => {
     const nextWorkspace: WorkspaceRecord = {
@@ -1841,6 +1929,7 @@ export default function Home() {
 
   const startNewAnalysis = useCallback(() => {
     if (workspaceRef.current && !window.confirm('开始新分析会从本机工作区删除当前报告、参考图和复现图，且无法撤销。已导出的文件不会受影响。是否继续？')) return;
+    clearReportTabPreference();
     workspaceMutationRef.current += 1;
     workspaceRef.current = null;
     setWorkspace(null);
@@ -1863,13 +1952,17 @@ export default function Home() {
   // The settings dialog keeps one fixed slot in both layouts, so a report
   // appearing or closing while it is open does not remount it and wipe the form.
   const body = workspace
-    ? <>{loadError && <div className="global-alert" role="status">{loadError}</div>}{workspaceConflictNotice}<ReportWorkspace workspace={workspace} credentials={usableCredentials} defaultCredentialId={selectedCredential} credentialReady={credentialHydrated} canUseCredentials={canUseCredentials} credentialEpoch={credentialEpoch} onWorkspaceChange={handleWorkspaceChange} onNew={startNewAnalysis} onSettings={openSettings} /></>
+    ? <>{loadError && <div className="global-alert" role="status">{loadError}</div>}{workspaceConflictNotice}<ReportWorkspace key={`${workspaceResetGeneration}:${workspace.report.meta.generated_at}`} workspace={workspace} credentials={usableCredentials} defaultCredentialId={selectedCredential} credentialReady={credentialHydrated} canUseCredentials={canUseCredentials} credentialEpoch={credentialEpoch} onWorkspaceChange={(patch) => {
+      if (workspaceResetGenerationRef.current === workspaceResetGeneration) handleWorkspaceChange(patch);
+    }} onNew={startNewAnalysis} onSettings={openSettings} /></>
     : (
     <main className="app-shell">
       <Topbar onSettings={openSettings} />
       {loadError && <div className="global-alert" role="status">{loadError}</div>}
       {workspaceConflictNotice}
-      <Intake credentials={usableCredentials} credentialReady={credentialHydrated} canUseCredentials={canUseCredentials} selectedCredential={selectedCredential} credentialEpoch={credentialEpoch} onSelectCredential={selectCredential} onOpenSettings={openSettings} onReport={handleReport} onDraftActiveChange={handleIntakeDraftActive} />
+      <Intake key={workspaceResetGeneration} credentials={usableCredentials} credentialReady={credentialHydrated} canUseCredentials={canUseCredentials} selectedCredential={selectedCredential} credentialEpoch={credentialEpoch} onSelectCredential={selectCredential} onOpenSettings={openSettings} onReport={(report, preview, credentialId) => {
+        if (workspaceResetGenerationRef.current === workspaceResetGeneration) handleReport(report, preview, credentialId);
+      }} onDraftActiveChange={handleIntakeDraftActive} />
       <footer className="footer-line">报告包括：逐图说明、数据与方法、复现步骤、代码框架、Prompt 和核查项。</footer>
     </main>
     );
