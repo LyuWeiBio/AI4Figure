@@ -50,11 +50,67 @@ describe.skipIf(!python)('offline SVG rendering benchmark (requires Python 3.8+)
     expect(Object.values(result.panels[1].checks)).not.toContain(false);
   });
 
-  it('catches a line laid over the correct scatter points', () => {
-    const withLines = reference.replace('</svg>', '<path d="M130 262 L225 214 L320 190" stroke="#4477aa" fill="none"/></svg>');
+  it.each(['#4477aa', 'gray'])('catches a %s line laid over the correct scatter points', (stroke) => {
+    const withLines = reference.replace('</svg>', `<path d="M130 262 L225 214 L320 190" stroke="${stroke}" fill="none"/></svg>`);
     const result = grade(withLines);
     expect(result.status).toBe(1);
     expect(result.panels[0].checks).toMatchObject({ marks: false, groups: true, data: true });
+  });
+
+  it.each([
+    ['A', '<line x1="130" y1="190" x2="130" y2="262" stroke="#4477aa"/>'],
+    ['B', '<path d="M555 222v-12" fill="none" stroke="gray"/>'],
+    ['A', '<g transform="translate(130,262)"><polyline points="0,0 0,-5" stroke="black"/></g>'],
+    ['B', '<path d="M695 142v-5z" stroke="#cc6677"/>'],
+    ['A', '<polyline points="225,55 225,172 225,214" stroke="gray"/>'],
+    ['A', '<path d="M225 55V100L230 105 M555 40v10" fill="none" stroke="gray"/>'],
+    ['A', '<path d="M130 190v72 M12 10 Q14 13 16 15" fill="none" stroke="gray"/>'],
+    ['B', '<path d="M670 120q10 -20 25 22v-5" fill="none" stroke="gray"/>'],
+  ])('rejects the extra vertical stroke only in panel %s (%s)', (affectedPanel, stroke) => {
+    const result = grade(reference.replace('</svg>', stroke + '</svg>'));
+    expect(result.status).toBe(1);
+    for (const panel of result.panels) {
+      expect(panel.checks).toEqual({
+        layout: true, axes: true, marks: panel.id !== affectedPanel, groups: true, data: true,
+      });
+    }
+  });
+
+  it('keeps vertical ticks, spines, full grid lines and invisible or external strokes out of the score', () => {
+    const decorations = `
+      <path d="M130 310v-8 M320 316v-12 M555 310v5" fill="none" stroke="black"/>
+      <polyline points="225,70 225,190 225,310 362,310" fill="none" stroke="#ccc"/>
+      <line x1="762" y1="70" x2="762" y2="310" stroke="black"/>
+      <line x1="410" y1="100" x2="410" y2="210" stroke="#4477aa"/>
+      <g stroke-width="0px" stroke="#cc6677"><path d="M130 190V262"/></g>
+      <path d="M555 170V222" stroke="gray" stroke-opacity="0"/>
+      <path d="M695 142v0" stroke="gray"/>
+    `;
+    expect(grade(reference.replace('</svg>', decorations + '</svg>')).status).toBe(0);
+  });
+
+  it('ignores plot grid lines and a colored legend outside the plotting area', () => {
+    const withLegend = reference.replace('</svg>', `
+      <path d="M88 190 H362 M225 70 V310" stroke="#cccccc" fill="none"/>
+      <circle cx="166" cy="50" r="5" fill="#4477aa"/><text x="175" y="54">Control</text>
+      <circle cx="261" cy="50" r="5" fill="#cc6677"/><text x="270" y="54">Treated</text>
+    </svg>`);
+    expect(grade(withLegend).status).toBe(0);
+  });
+
+  it('uses actual tick positions and tests the plotted bar values in data units', () => {
+    const wideAxis = reference
+      .replace('>5</text><text x="477" y="74">10<', '>50</text><text x="477" y="74">100<')
+      .replace('x="477" y="194"', 'x="477" y="196"')
+      .replace('</svg>', '<path d="M488 70 h-5 M488 190 h-5 M488 310 h-5" stroke="gray" fill="none"/></svg>');
+    const wrong = wideAxis.replace('y="222" width="62" height="88"', 'y="307.6" width="62" height="2.4"')
+      .replace('y="142" width="62" height="168"', 'y="298" width="62" height="12"');
+    const right = wideAxis.replace('y="222" width="62" height="88"', 'y="301.2" width="62" height="8.8"')
+      .replace('y="142" width="62" height="168"', 'y="293.2" width="62" height="16.8"');
+    const failing = grade(wrong);
+    expect(failing.status).toBe(1);
+    expect(failing.panels[1].checks).toMatchObject({ axes: true, marks: true, groups: true, data: false });
+    expect(grade(right).status).toBe(0);
   });
 
   it('catches swapped axes, group labels, panel labels and a wrong mean separately', () => {
