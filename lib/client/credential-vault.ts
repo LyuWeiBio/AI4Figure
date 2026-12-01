@@ -116,6 +116,7 @@ function profiles(credentials: ModelCredential[]): CredentialProfile[] {
     secretPersistence: credential.secretPersistence,
     verifiedAt: credential.verifiedAt,
     verifiedLatencyMs: credential.verifiedLatencyMs,
+    structuredMode: credential.structuredMode,
     createdAt: credential.createdAt,
     updatedAt: credential.updatedAt,
   }));
@@ -246,6 +247,19 @@ function validCredentials(value: unknown, persistence: ModelCredential['secretPe
     const validDate = (date: unknown) => typeof date === 'string' && !Number.isNaN(Date.parse(date)) ? date : undefined;
     // A corrected model ID was never verified, so it must be re-tested.
     const verified = Boolean(endpoint) && model === rawModel;
+    const verifiedAt = verified ? validDate(credential.verifiedAt) : undefined;
+    const mode = credential.structuredMode;
+    const structuredMode = provider === 'compatible'
+      && verifiedAt
+      && endpoint === credential.endpoint
+      && model === credential.model
+      && apiKey === credential.apiKey
+      && reasoningEffort === credential.reasoningEffort
+      && contextTokens === credential.contextTokens
+      && maxOutputTokens === credential.maxOutputTokens
+      && (mode === 'native-schema' || mode === 'json-object')
+      ? mode
+      : undefined;
     seenIds.add(id);
     return [{
       id,
@@ -259,7 +273,8 @@ function validCredentials(value: unknown, persistence: ModelCredential['secretPe
       maxOutputTokens,
       keyHint: typeof credential.keyHint === 'string' ? credential.keyHint.slice(0, 80) : `•••• ${apiKey.slice(-4)}`,
       secretPersistence: persistence,
-      verifiedAt: verified ? validDate(credential.verifiedAt) : undefined,
+      verifiedAt,
+      ...(structuredMode ? { structuredMode } : {}),
       verifiedLatencyMs: verified && Number.isInteger(credential.verifiedLatencyMs) && Number(credential.verifiedLatencyMs) > 0 && Number(credential.verifiedLatencyMs) < 300_000 ? Number(credential.verifiedLatencyMs) : undefined,
       createdAt: validDate(credential.createdAt) || now,
       updatedAt: validDate(credential.updatedAt) || now,

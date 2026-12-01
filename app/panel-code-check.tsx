@@ -9,7 +9,6 @@ export function PanelCodeCheck({ report, language }: { report: FigureReport; lan
   const code = language === 'python' ? report.reproduction.python_code : report.reproduction.r_code;
   const checks = useMemo(() => reviewPanelCode(report.panels, code, language), [report.panels, code, language]);
   const [copyLabel, setCopyLabel] = useState('复制修正要求');
-  const needsReview = checks.some((check) => check.status !== 'matched');
 
   async function copyRepairPrompt() {
     try {
@@ -23,7 +22,7 @@ export function PanelCodeCheck({ report, language }: { report: FigureReport; lan
   return (
     <section className="panel-code-check" aria-label="逐面板代码检查">
       <h3>逐面板代码检查</h3>
-      <p>按面板标记检查绘图调用。坐标轴、单位、分组和布局仍需用出图结果核对。</p>
+      <p>此处显示各面板代码段里识别到的绘图调用。请渲染脚本后核对图型、坐标轴、单位、分组和布局。</p>
       <ul>{checks.map((check, index) => (
         <li key={index}>
           <strong>Panel {check.panelId} · {check.expected}</strong>
@@ -31,7 +30,7 @@ export function PanelCodeCheck({ report, language }: { report: FigureReport; lan
           <p>{check.detail}</p>
         </li>
       ))}</ul>
-      {needsReview && <button type="button" onClick={copyRepairPrompt} aria-live="polite">{copyLabel}</button>}
+      <button type="button" onClick={copyRepairPrompt} aria-live="polite">{copyLabel}</button>
     </section>
   );
 }

@@ -2,6 +2,7 @@ export type ProviderId = 'openai' | 'anthropic' | 'gemini' | 'kimi' | 'compatibl
 export type ReasoningEffort = 'default' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type Confidence = '高' | '中' | '低';
 export type EvidenceSource = '截图可见' | 'Legend 明示' | '模型推断' | '待确认';
+export type StructuredOutputMode = 'native-schema' | 'json-object';
 
 export type CredentialProfile = {
   id: string;
@@ -16,6 +17,7 @@ export type CredentialProfile = {
   secretPersistence: 'session' | 'remembered';
   verifiedAt?: string;
   verifiedLatencyMs?: number;
+  structuredMode?: StructuredOutputMode;
   createdAt: string;
   updatedAt: string;
 };
@@ -154,7 +156,7 @@ export type ConnectionCapabilities = {
   transport: true;
   vision: true;
   structuredOutput: true;
-  structuredMode: 'native-schema' | 'json-object';
+  structuredMode: StructuredOutputMode;
 };
 
 export type ConnectionResult = {

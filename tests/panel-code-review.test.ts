@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { reviewPanelCode } from '../lib/panel-code-review';
 import { rawFigureReport } from './fixtures';
@@ -42,6 +43,27 @@ describe('panel code review', () => {
     expect(reviewPanelCode(panels, code, 'python')[0].status).toBe('unverified');
   });
 
+  it.each([['python', 'py'], ['r', 'R']] as const)('recognizes both panels in the trusted %s renderer', (language, extension) => {
+    const source = readFileSync(new URL(`../benchmarks/figure-reproduction/render-reference.${extension}`, import.meta.url), 'utf8');
+    expect(reviewPanelCode(panels, source, language).map((result) => result.status)).toEqual(['matched', 'matched']);
+  });
+
+  it('recognizes a pyplot-derived alias and rejects an unrelated or reassigned receiver', () => {
+    const setup = 'from matplotlib import pyplot as plotting\nfig, panels = plotting.subplots(1, 2)\nleft = panels[0]\n';
+    const code = '# Panel A\nleft.scatter(x, y)';
+    const grade = (script: string) => reviewPanelCode(panels, script, 'python')[0].status;
+    expect(grade(setup + code)).toBe('matched');
+    expect(grade(code)).toBe('unverified');
+    expect(grade(setup + 'left = other_object\n' + code)).toBe('unverified');
+    expect(grade('ax = other_object\n# Panel A\nax.scatter(x, y)')).toBe('unverified');
+  });
+
+  it('does not treat a Python helper definition as drawing evidence without a direct invocation', () => {
+    const code = 'def render():\n    # Panel A\n    ax.scatter(x, y)\n';
+    expect(reviewPanelCode(panels, code, 'python')[0].status).toBe('unverified');
+    expect(reviewPanelCode(panels, code + 'render()', 'python')[0].status).toBe('matched');
+  });
+
   it.each([
     ['python', '热图（heatmap）', 'sns.heatmap(matrix)'],
     ['python', '折线图', 'plt.plot(time, value)\nplt.show()'],
@@ -64,6 +86,7 @@ describe('panel code review', () => {
     ['python', '荧光图像和热图', 'sns.heatmap(data)'],
     ['r', '散点图', 'ggplot(df) + geom_boxplot() + geom_point()'],
     ['r', '散点图', 'plot(x, y, type="l")'],
+    ['r', '散点图', 'plot(x, y, pch=16, type="l")'],
     ['r', '热图', 'custom::heatmap(df)'],
     ['r', '热图', 'ggplot2::heatmap(df)'],
     ['r', '散点图', 'mpl.scatter(x,y)'],

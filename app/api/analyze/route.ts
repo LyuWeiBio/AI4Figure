@@ -252,16 +252,17 @@ export async function POST(request: Request) {
   bodyRelease();
   bodyContext.dispose();
 
-  const retryAfter = limiter.consume(client);
-  if (retryAfter !== null) {
-    context.dispose();
-    return problemResponse({ code: 'RATE_LIMITED', message: '分析请求过于频繁，请稍后重试。', requestId: context.id, retryable: true }, 429, { 'Retry-After': String(retryAfter) });
-  }
-
   const release = inFlight.tryAcquire();
   if (!release) {
     context.dispose();
     return problemResponse({ code: 'SERVER_BUSY', message: '当前分析任务较多，请稍后重试。', requestId: context.id, retryable: true }, 503, { 'Retry-After': '15' });
+  }
+
+  const retryAfter = limiter.consume(client);
+  if (retryAfter !== null) {
+    release();
+    context.dispose();
+    return problemResponse({ code: 'RATE_LIMITED', message: '分析请求过于频繁，请稍后重试。', requestId: context.id, retryable: true }, 429, { 'Retry-After': String(retryAfter) });
   }
 
   const encoder = new TextEncoder();
@@ -377,7 +378,7 @@ export async function POST(request: Request) {
         const synthesisLegend = fitTextToTokenBudget(parsed.legend, Math.floor(budget * 0.25), 'json-string');
         try {
           const synthesis = await callProvider(
-            lead.credential,
+            { ...lead.credential, structuredMode: lead.report.meta.structured_mode },
             {
               name: 'figure_report',
               schema: FIGURE_REPORT_JSON_SCHEMA,

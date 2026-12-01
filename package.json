@@ -7,7 +7,7 @@
   },
   "scripts": {
     "check:node": "node scripts/check-node-version.mjs",
-    "predev": "npm run check:node",
+    "predev": "npm run check:node && node scripts/check-installed-dependencies.mjs",
     "dev": "vinext dev",
     "prebuild": "npm run check:node",
     "build": "node scripts/build-production.mjs",

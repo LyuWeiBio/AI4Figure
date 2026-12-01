@@ -42,8 +42,9 @@ function panelKey(id: string) {
 // Mask literals before looking at comments or calls. A panel-like line inside a
 // docstring, multi-line R string or quoted identifier cannot change ownership.
 function panelSections(code: string, language: Language) {
-  const sections = new Map<string, string[] | null>();
-  let current: string[] | null = null;
+  const sections = new Map<string, number[] | null>();
+  const lines: string[] = [];
+  let current: number[] | null = null;
   let delimiter = '';
   let rawR = false;
   for (const line of code.split(/\r\n?|\n/)) {
@@ -88,18 +89,103 @@ function panelSections(code: string, language: Language) {
       masked += ch;
       i++;
     }
-    current?.push(masked);
+    current?.push(lines.length);
+    lines.push(masked);
   }
-  return sections;
+  return { sections, lines };
+}
+
+function pythonInvokedLines(lines: string[]) {
+  // Recognize direct calls into named functions. Bodies with no such path
+  // from the script are not evidence, even when they include a panel marker.
+  const scopes: { indent: number; name: string }[] = [];
+  const calls = new Map<string, Set<string>>();
+  const owners = lines.map((line) => {
+    if (!line.trim()) return '';
+    const indent = line.match(/^\s*/)?.[0].replace(/\t/g, '        ').length ?? 0;
+    while (scopes.length && scopes[scopes.length - 1].indent >= indent) scopes.pop();
+    const def = /^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/.exec(line);
+    if (def) {
+      scopes.push({ indent, name: def[1] });
+      return null;
+    }
+    const owner = scopes[scopes.length - 1]?.name ?? '';
+    const targets = calls.get(owner) ?? new Set<string>();
+    for (const call of line.matchAll(/(?<![\w.])([A-Za-z_]\w*)\s*\(/g)) targets.add(call[1]);
+    calls.set(owner, targets);
+    return owner;
+  });
+  const invoked = new Set(['']);
+  for (const name of invoked) for (const target of calls.get(name) ?? []) invoked.add(target);
+  return lines.map((line, i) => owners[i] !== null && invoked.has(owners[i]) ? line : '');
+}
+
+function pythonOwners(lines: string[]) {
+  const pyplot = new Set(['matplotlib.pyplot']);
+  const axes = new Set<string>();
+  const figures = new Set<string>();
+  const reassigned = new Set<string>();
+  for (const line of lines) {
+    const library = /^\s*(?:import\s+matplotlib\.pyplot|from\s+matplotlib\s+import\s+pyplot)(?:\s+as\s+(\w+))?\s*$/.exec(line);
+    if (library) pyplot.add(library[1] ?? 'pyplot');
+    const assignment = /^\s*([\w(),[\] \t]+)\s*=\s*([^=].*)$/.exec(line);
+    if (!assignment) continue;
+    const names = assignment[1].match(/[A-Za-z_]\w*/g) ?? [];
+    const [name, ...rest] = names;
+    if (!name) continue;
+    const call = /^([\w.]+)\.([\w]+)\s*\(/.exec(assignment[2]);
+    const fromPyplot = call && pyplot.has(call[1]) && !reassigned.has(call[1]);
+    if (fromPyplot && /^(?:subplots|subplot_mosaic)$/.test(call[2]) && rest.length) {
+      figures.add(name);
+      rest.forEach((axis) => axes.add(axis));
+    } else if (fromPyplot && call[2] === 'figure' && !rest.length) {
+      figures.add(name);
+    } else if (call && !rest.length && ((fromPyplot && /^(?:subplot|axes|gca)$/.test(call[2])) ||
+               (figures.has(call[1]) && !reassigned.has(call[1]) && /^(?:add_subplot|add_axes|subplots|gca)$/.test(call[2])))) {
+      axes.add(name);
+    } else {
+      const indexed = /^([A-Za-z_]\w*)\[[\w,:§ \t]+\]\s*$/.exec(assignment[2]);
+      if (indexed && !rest.length && axes.has(indexed[1]) && !reassigned.has(indexed[1])) axes.add(name);
+      else names.forEach((name) => reassigned.add(name));
+    }
+  }
+  return { inferred: new Set([...pyplot, ...axes]), reassigned };
+}
+
+function rPlotUsesPoints(args: string) {
+  let depth = 0;
+  let start = 0;
+  const fields = [];
+  for (let i = 0; i < args.length; i++) {
+    const character = args[i];
+    if (character === ')' && depth === 0) {
+      fields.push(args.slice(start, i).trim());
+      const column = /^[A-Za-z_.][\w.]*(?:\$[A-Za-z_.][\w.]*)?$/;
+      return column.test(fields[0] ?? '') && column.test(fields[1] ?? '')
+        && fields.slice(2).every((field) => /^[a-zA-Z_]\w*\s*=/.test(field) && !/^type\s*=/.test(field))
+        && fields.slice(2).some((field) => /^pch\s*=\s*(?:[0-9]|1\d|2[0-5])L?$/.test(field));
+    }
+    if (character === ',' && depth === 0) {
+      fields.push(args.slice(start, i).trim());
+      start = i + 1;
+    }
+    if ('([{'.includes(character)) depth++;
+    if (')]}'.includes(character)) depth--;
+    if (depth < 0) break;
+  }
+  return false;
 }
 
 // A recognized layer plus another possible drawing layer is inconclusive.
 const unknownLayer = '?';
-function drawingFamilies(section: string, language: Language) {
+function drawingFamilies(section: string, language: Language, owners: ReturnType<typeof pythonOwners> | null) {
   const result = new Set<string>();
-  if (language === 'python') {
-    const calls = /(?<![\w.])(plt|pyplot|matplotlib\.pyplot|ax\d*|axes|axs|sns|seaborn|px|plotly\.express)(?:\[[\w,: \t]+\])?\s*\.\s*([\w]+)\s*\(/g;
+  if (language === 'python' && owners) {
+    const calls = /(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*?)(?:\[[\w,:§ \t]+\])?\s*\.\s*([\w]+)\s*\(/g;
     for (const match of section.matchAll(calls)) {
+      if (owners.reassigned.has(match[1])) continue;
+      if (!/^(?:plt|pyplot|matplotlib\.pyplot|ax\d*|axes|axs|sns|seaborn|px|plotly\.express)$/.test(match[1])
+          && !owners.inferred.has(match[1])) continue;
       const owner = /^(?:sns|seaborn)$/.test(match[1]) ? 'sns' : /^(?:px|plotly\.express)$/.test(match[1]) ? 'px' : 'mpl';
       const method = match[2];
       const call = owner + '.' + method;
@@ -122,7 +208,9 @@ function drawingFamilies(section: string, language: Language) {
         if (fn.startsWith('geom_') || callFamily.has(fn)) result.add(unknownLayer);
         continue;
       }
-      if (!fn.includes('.') && callFamily.has(fn)) result.add(callFamily.get(fn)!);
+      const argsStart = match.index! + match[0].length;
+      if (fn === 'plot' && rPlotUsesPoints(section.slice(argsStart, argsStart + 2_048))) result.add('散点图');
+      else if (!fn.includes('.') && callFamily.has(fn)) result.add(callFamily.get(fn)!);
       else if (/^geom_|^(?:plot|image|pie|contour|persp|polygon)$/.test(fn)) result.add(unknownLayer);
     }
   }
@@ -132,7 +220,9 @@ function drawingFamilies(section: string, language: Language) {
 export function reviewPanelCode(panels: FigureReport['panels'], code: string, language: Language): PanelCodeReview[] {
   // The report contract caps each script at 60,000 characters. A truncated
   // scan could miss a later duplicate anchor or conflicting layer.
-  const sections = code.length <= 60_000 ? panelSections(code, language) : new Map<string, string[] | null>();
+  const { sections, lines } = panelSections(code.length <= 60_000 ? code : '', language);
+  const inspected = language === 'python' ? pythonInvokedLines(lines) : lines;
+  const owners = language === 'python' ? pythonOwners(inspected) : null;
   const keys = panels.map((panel) => panelKey(panel.id));
   return panels.map((panel, i) => {
     const key = keys[i];
@@ -143,7 +233,7 @@ export function reviewPanelCode(panels: FigureReport['panels'], code: string, la
     }
     const expected = expectedFamily(panel.chart_type);
     if (!expected) return { ...base, status: 'unverified', detail: '此图型需要人工核对其绘制方式。' };
-    const observed = drawingFamilies(section.join('\n'), language);
+    const observed = drawingFamilies(section.map((index) => inspected[index]).join('\n'), language, owners);
     if (observed.size !== 1 || observed.has(unknownLayer)) {
       return { ...base, status: 'unverified', detail: '代码段中的绘图调用不足以判定单一图型。' };
     }

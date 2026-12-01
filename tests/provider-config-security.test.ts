@@ -44,6 +44,13 @@ describe('provider endpoint normalization', () => {
 });
 
 describe('server-side outbound authorization', () => {
+  it('supports the official Kimi Code overseas endpoint and keeps named-provider authorization exact', () => {
+    const endpoint = resolveProviderEndpoint('kimi', 'https://api.kimi.ai/coding/v1');
+    expect(endpoint).toBe('https://api.kimi.ai/coding/v1/chat/completions');
+    expect(authorizeProviderEndpoint('kimi', endpoint).hostname).toBe('api.kimi.ai');
+    expect(() => authorizeProviderEndpoint('openai', endpoint)).toThrow(/官方/);
+  });
+
   it('allows only exact official hostnames for named providers', () => {
     expect(authorizeProviderEndpoint('openai', 'https://api.openai.com/v1/responses').hostname).toBe('api.openai.com');
     expect(() => authorizeProviderEndpoint('openai', 'https://api.openai.com.evil.example/v1/responses')).toThrow(/官方/);

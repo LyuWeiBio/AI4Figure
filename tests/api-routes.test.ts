@@ -108,6 +108,24 @@ describe('connection validation route', () => {
     expect(body.capabilities).toEqual({ transport: true, vision: true, structuredOutput: true, structuredMode: 'native-schema' });
   });
 
+  it('rechecks native format support when the compatible connection is explicitly validated', async () => {
+    vi.stubEnv('ALLOWED_COMPATIBLE_HOSTS', 'gateway.example');
+    vi.spyOn(visionProbe, 'createVisionProbes').mockReturnValue(FIXED_PROBES);
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => new Response(JSON.stringify({
+      status: 'completed',
+      output_text: JSON.stringify(probeAnswerFromRequest(init)),
+      output: [],
+    })));
+    vi.stubGlobal('fetch', fetchMock);
+    const response = await validateConnection(jsonRequest('/api/validate-connection', {
+      ...requestCredential(), provider: 'compatible', endpoint: 'https://gateway.example/v1/responses', structuredMode: 'json-object',
+    }));
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({ capabilities: { structuredMode: 'native-schema' } });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body)).text.format.type).toBe('json_schema');
+  });
+
   it('reports an image decoder that cannot start as a retryable 503 instead of a corrupt probe image', async () => {
     const truncatedJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0, 0x0b, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xff, 0xda, 0, 8, 1, 1, 0, 0, 0x3f, 0, 0, 0xff, 0xd9]);
     // A failed decode drops the reusable decoder, so the probe must create one.
@@ -377,6 +395,36 @@ describe('analysis token budget and provenance', () => {
     return complete.report;
   }
 
+  it('learns a compatible format for a legacy profile and isolates that preference by model and key', async () => {
+    vi.stubEnv('ALLOWED_COMPATIBLE_HOSTS', 'gateway.example');
+    const formats: string[] = [];
+    const fallbackKey = 'sk-test-cache-route-12345678';
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const format = JSON.parse(String(init?.body)).text.format.type;
+      formats.push(format);
+      if (format === 'json_schema' && new Headers(init?.headers).get('authorization') === `Bearer ${fallbackKey}`
+        && JSON.parse(String(init?.body)).model === 'legacy-json-model') {
+        return new Response(JSON.stringify({ error: { message: 'json_schema is not supported' } }), { status: 400 });
+      }
+      return new Response(JSON.stringify({ status: 'completed', output_text: JSON.stringify(rawFigureReport), output: [] }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const profile = { ...requestCredential('legacy-json-model'), provider: 'compatible',
+      endpoint: 'https://gateway.example/v1/responses', apiKey: fallbackKey };
+    for (const [current, expected] of [
+      [profile, 'json-object'],
+      [profile, 'json-object'],
+      [{ ...profile, model: 'native-model' }, 'native-schema'],
+      [{ ...profile, apiKey: 'sk-test-new-cache-key-12345678' }, 'native-schema'],
+    ] as const) {
+      const report = await completeEvent(await analyze(jsonRequest('/api/analyze', {
+        credentials: [current], image: `data:image/png;base64,${tinyPngBase64}`,
+      })));
+      expect(report.meta.structured_mode).toBe(expected);
+    }
+    expect(formats).toEqual(['json_schema', 'json_object', 'json_object', 'json_schema', 'json_schema']);
+  });
+
   it('requests the configured output limit and reports a truncated legend instead of dropping it silently', async () => {
     const bodies: Array<Record<string, unknown>> = [];
     vi.stubGlobal('fetch', successfulFetch(bodies));
@@ -539,6 +587,54 @@ describe('per-client rate limiting', () => {
       output: [],
     }), { status: 200 }))));
   }
+
+  it.each([
+    { path: '/api/analyze', handler: analyze, slots: 6, budget: 12,
+      body: { credentials: [requestCredential()], image: `data:image/png;base64,${tinyPngBase64}` } },
+    { path: '/api/validate-connection', handler: validateConnection, slots: 4, budget: 20, body: requestCredential() },
+  ])('preserves the model budget after $path returns busy', async ({ path, handler, slots, budget, body }) => {
+    const isAnalysis = path === '/api/analyze';
+    vi.spyOn(visionProbe, 'createVisionProbes').mockReturnValue(FIXED_PROBES);
+    let unblock = () => {};
+    const pending = new Promise<void>((resolve) => { unblock = resolve; });
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      await pending;
+      return new Response(JSON.stringify({
+        status: 'completed',
+        output_text: JSON.stringify(isAnalysis ? rawFigureReport : probeAnswerFromRequest(init)),
+        output: [],
+      }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const active = Array.from({ length: slots }, () =>
+      handler(requestFrom('192.0.2.80', path, body)).then((response) => response.text()));
+    try {
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(slots));
+      for (let index = 0; index < budget; index += 1) {
+        const busy = await handler(requestFrom('192.0.2.81', path, body));
+        expect(busy.status).toBe(503);
+        await expect(busy.json()).resolves.toMatchObject({ code: 'SERVER_BUSY' });
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(slots);
+    } finally {
+      unblock();
+      await Promise.all(active);
+    }
+    for (let index = 0; index < budget; index += 1) {
+      const accepted = await handler(requestFrom('192.0.2.81', path, body));
+      expect(accepted.status).toBe(200);
+      await accepted.text();
+    }
+    for (let index = 0; index < slots; index += 1) {
+      const limited = await handler(requestFrom('192.0.2.81', path, body));
+      expect(limited.status).toBe(429);
+      await limited.text();
+    }
+    const anotherClient = await handler(requestFrom('192.0.2.82', path, body));
+    expect(anotherClient.status).toBe(200);
+    await anotherClient.text();
+    expect(fetchMock).toHaveBeenCalledTimes(slots + budget + 1);
+  });
 
   it('counts only validated requests against the limit, per trusted client IP', async () => {
     probeFetch();

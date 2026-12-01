@@ -10,14 +10,34 @@ export function markdownCodeBlock(value: string, language: string) {
   return `${fence}${language}\n${value}\n${fence}`;
 }
 
-export function markdownTableCell(value: string) {
-  return value.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, '<br>');
+function entity(character: string) {
+  return `&#${character.charCodeAt(0)};`;
 }
 
-// Model text may span lines; indent continuations to the item's content
-// column so paragraphs and sub-lists stay inside the list item.
+function markdownText(value: string) {
+  // Put bare addresses in code spans too. Some GFM parsers autolink after
+  // decoding entities, but they leave text in code spans alone.
+  const addresses = /(\b(?:https?:\/\/|www\.)[^\s<>\x60|]+|[\w.+-]+@[\w-]+(?:\.[\w-]+)+)/gi;
+  return value.replace(/\r\n?/g, '\n').split(addresses).map((part, index) => index % 2
+    ? `\`${part}\``
+    : part.replace(/[&<>\x60*_~#[\]\\|:$@]/g, entity)
+      .replace(/\bwww\./gi, (match) => `${match.slice(0, -1)}&#46;`)
+      .replace(/^([ \t]*)([-+=])(?=[ \t+=-]|$)/gm, (_, indent: string, marker: string) => indent + entity(marker))
+      .replace(/^([ \t]*\d{1,9})([.)])(?=[ \t]|$)/gm, (_, prefix: string, marker: string) => prefix + entity(marker))
+      .replace(/^([ \t]+)/gm, (indent) => (indent.length >= 4 || indent.includes('\t')) ? indent.replace(/./g, entity) : indent)
+  ).join('');
+}
+
+function inlineText(value: string) {
+  return markdownText(value.replace(/\r\n?|\n/g, ' '));
+}
+
+export function markdownTableCell(value: string) {
+  return markdownText(value).replace(/\n/g, '<br>');
+}
+
 function continued(value: string, indent = '  ') {
-  return value.replace(/\r?\n/g, `\n${indent}`);
+  return markdownText(value).replace(/\n/g, `\n${indent}`);
 }
 
 function bullets(items: string[]) {
@@ -37,7 +57,7 @@ function reviewSection(review: NonNullable<FigureReport['review']>) {
     : '';
   // The server's synthesis note already starts with this sentence.
   const counts = sentence && !review.synthesis_note.includes(sentence) ? `\n\n${sentence}` : '';
-  const models = review.models.map((model) => `- ${model.provider} / ${model.model}（证据充分度：${model.confidence}）：${continued(model.core_message)}`).join('\n');
+  const models = review.models.map((model) => `- ${model.provider} / ${inlineText(model.model)}（证据充分度：${model.confidence}）：${continued(model.core_message)}`).join('\n');
   const warnings = review.warnings?.length ? `\n\n### 复核提示\n${bullets(review.warnings)}` : '';
   return `## 多模型复核\n\n${continued(review.synthesis_note)}${counts}\n\n${models}${warnings}\n\n`;
 }
@@ -66,7 +86,7 @@ function comparisonSection({ candidateName, comparison }: ComparisonWorkspace) {
 - 复现图：${continued(candidateName || '当前版本')}
 - 视觉相似度（模型估计）：${comparison.overall_score} / 100
 
-${comparison.summary}
+${markdownText(comparison.summary)}
 
 | 维度 | 估计分 | 参考图 | 复现图 | 优先级 | 修改建议 |
 |---|---|---|---|---|---|
@@ -85,11 +105,11 @@ ${bullets(comparison.limitations)}
 
 /** The whole report as Markdown; backs both 复制完整分析 and 导出 Markdown. */
 export function reportToMarkdown(report: FigureReport, workspace?: Pick<WorkspaceRecord, 'checkedItems' | 'comparison'>) {
-  const panels = report.panels.map((panel) => `### Panel ${panel.id} · ${panel.chart_type}\n\n${panel.purpose}\n\n- 可见元素：${continued(panel.visible_elements.join('；'))}\n- 视觉编码：${continued(panel.encodings.join('；'))}\n- 输入数据：${continued(panel.input_data.join('；'))}\n- 主要发现：${continued(panel.finding)}\n- 科学解读：${continued(panel.interpretation)}\n- 方法：${continued(panel.methods.join('；'))}\n- 证据：${panel.source_tags.join(' / ')}；证据充分度：${panel.confidence}`).join('\n\n');
+  const panels = report.panels.map((panel) => `### Panel ${inlineText(panel.id)} · ${inlineText(panel.chart_type)}\n\n${markdownText(panel.purpose)}\n\n- 可见元素：${continued(panel.visible_elements.join('；'))}\n- 视觉编码：${continued(panel.encodings.join('；'))}\n- 输入数据：${continued(panel.input_data.join('；'))}\n- 主要发现：${continued(panel.finding)}\n- 科学解读：${continued(panel.interpretation)}\n- 方法：${continued(panel.methods.join('；'))}\n- 证据：${panel.source_tags.join(' / ')}；证据充分度：${panel.confidence}`).join('\n\n');
   const steps = report.reproduction.workflow_steps.map((step, index) => {
     const prefix = `${index + 1}. `;
     const pad = ' '.repeat(prefix.length);
-    return `${prefix}**${step.title}** — ${continued(step.detail, pad)}\n${pad}- 输出：${continued(step.output, `${pad}  `)}`;
+    return `${prefix}**${inlineText(step.title)}** — ${continued(step.detail, pad)}\n${pad}- 输出：${continued(step.output, `${pad}  `)}`;
   }).join('\n');
   const parameters = report.reproduction.parameters.map((parameter) => `| ${markdownTableCell(parameter.name)} | ${markdownTableCell(parameter.recommended)} | ${markdownTableCell(parameter.range)} | ${markdownTableCell(parameter.impact)} | ${parameter.source} / ${parameter.confidence} |`).join('\n');
   const uncertainties = report.uncertainties.map((item) => `| ${markdownTableCell(item.item)} | ${markdownTableCell(item.reason)} | ${markdownTableCell(item.resolution)} | ${markdownTableCell(item.importance)} |`).join('\n');
@@ -104,16 +124,16 @@ export function reportToMarkdown(report: FigureReport, workspace?: Pick<Workspac
       `| ${language === 'python' ? 'Python' : 'R'} | ${markdownTableCell(check.panelId)} | ${markdownTableCell(check.expected)} | ${panelCodeReviewLabels[check.status]} | ${markdownTableCell(check.detail)} |`
     );
   }).join('\n');
-  return `# ${report.overview.title}
+  return `# ${inlineText(report.overview.title)}
 
-> ${report.overview.summary.replace(/\r?\n/g, '\n> ')}
+> ${continued(report.overview.summary, '> ')}
 
-- 分析模型：${report.meta.provider} / ${report.meta.model}
-- 生成时间：${report.meta.generated_at}${provenanceLines(report.meta)}
+- 分析模型：${report.meta.provider} / ${inlineText(report.meta.model)}
+- 生成时间：${inlineText(report.meta.generated_at)}${provenanceLines(report.meta)}
 
 ${report.meta.notices?.length ? `## 输入提示\n\n${bullets(report.meta.notices)}\n\n` : ''}${report.review ? reviewSection(report.review) : ''}## Figure 概览
 
-- 类型：${report.overview.figure_type}
+- 类型：${continued(report.overview.figure_type)}
 - 面板：${report.overview.panels_detected}
 - 证据充分度：${report.overview.overall_confidence}
 - 输入质量：${continued(report.overview.input_quality)}
@@ -121,9 +141,9 @@ ${report.meta.notices?.length ? `## 输入提示\n\n${bullets(report.meta.notice
 
 ## 科学问题与证据链
 
-**研究问题：** ${report.evidence_chain.question}
+**研究问题：** ${markdownText(report.evidence_chain.question)}
 
-**比较：** ${report.evidence_chain.comparison}
+**比较：** ${markdownText(report.evidence_chain.comparison)}
 
 ### 观察
 ${bullets(report.evidence_chain.observations)}
@@ -165,7 +185,7 @@ ${bullets(report.data_requirements.qc)}
 
 ## 复现流程
 
-工具链：${report.reproduction.toolchain.join('、')}
+工具链：${inlineText(report.reproduction.toolchain.join('、'))}
 
 ${steps}
 
@@ -177,9 +197,9 @@ ${parameters}
 
 ## 推荐复现 Prompt
 
-**${recommendedPrompt.title}**
+**${inlineText(recommendedPrompt.title)}**
 
-适用对象：${recommendedPrompt.target}
+适用对象：${inlineText(recommendedPrompt.target)}
 
 ### 使用前准备
 ${bullets(recommendedPrompt.required_inputs)}
