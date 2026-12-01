@@ -178,6 +178,30 @@ function canvasBlob(canvas: HTMLCanvasElement, type: 'image/png' | 'image/jpeg',
   return new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, type, quality));
 }
 
+// For downsampling, use the intrinsic dimensions of the same HTML image
+// element as the preview. PNG and WebP metadata support varies by browser.
+async function previewSize(file: File, signal?: AbortSignal) {
+  throwIfAborted(signal);
+  const image = new Image();
+  const url = URL.createObjectURL(file);
+  let onAbort: (() => void) | undefined;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      onAbort = () => reject(signal?.reason ?? abortError());
+      signal?.addEventListener('abort', onAbort, { once: true });
+      image.onload = () => resolve();
+      image.onerror = () => reject(new Error(DECODE_FAILED_MESSAGE));
+      image.src = url;
+    });
+    return { width: image.naturalWidth, height: image.naturalHeight };
+  } finally {
+    if (onAbort) signal?.removeEventListener('abort', onAbort);
+    image.onload = image.onerror = null;
+    image.removeAttribute('src');
+    URL.revokeObjectURL(url);
+  }
+}
+
 // Scientific figures are mostly flat color, thin lines and small text, where
 // JPEG ringing can blur exactly the details the model is asked to read. Keep a
 // PNG lossless when the re-encoded image fits the upload budget, and fall
@@ -186,18 +210,28 @@ const JPEG_QUALITIES = [0.9, 0.84, 0.78, 0.7];
 
 export async function prepareFigure(file: File, signal?: AbortSignal): Promise<PreparedFigure> {
   const inspected = await inspectFigure(file, signal);
-  const originalWidth = inspected.width;
-  const originalHeight = inspected.height;
+  let originalWidth = inspected.width;
+  let originalHeight = inspected.height;
   const initialScale = Math.min(1, TARGET_SIDE / Math.max(originalWidth, originalHeight));
-  let width = Math.max(1, Math.round(originalWidth * initialScale));
-  let height = Math.max(1, Math.round(originalHeight * initialScale));
   let bitmap: ImageBitmap | null = null;
   try {
+    // A smaller image needs no explicit resize. Decoding at its intrinsic
+    // aspect ratio lets us read back the actual displayed orientation.
+    if (initialScale < 1 && file.type !== 'image/jpeg') {
+      const size = await previewSize(file, signal);
+      const same = size.width === originalWidth && size.height === originalHeight;
+      const swapped = size.width === originalHeight && size.height === originalWidth;
+      if (!same && !swapped) throw new Error('浏览器读取的图片尺寸与文件头不一致，请重新导出图片。');
+      ({ width: originalWidth, height: originalHeight } = size);
+    }
+    let width = Math.max(1, Math.round(originalWidth * initialScale));
+    let height = Math.max(1, Math.round(originalHeight * initialScale));
+    throwIfAborted(signal);
     try {
       bitmap = await createImageBitmap(file, {
         imageOrientation: 'from-image',
-        resizeWidth: width,
-        resizeHeight: height,
+        ...(initialScale < 1 && originalWidth >= originalHeight ? { resizeWidth: width } : {}),
+        ...(initialScale < 1 && originalWidth < originalHeight ? { resizeHeight: height } : {}),
         resizeQuality: 'high',
       });
     } catch {
@@ -214,7 +248,13 @@ export async function prepareFigure(file: File, signal?: AbortSignal): Promise<P
       }
     }
     throwIfAborted(signal);
-    if (bitmap.width !== width || bitmap.height !== height) {
+    if (initialScale === 1 && file.type !== 'image/jpeg' && bitmap.width === originalHeight && bitmap.height === originalWidth) {
+      width = originalWidth = bitmap.width;
+      height = originalHeight = bitmap.height;
+    }
+    // Browsers can round the implicitly scaled short edge one pixel differently.
+    const rounding = initialScale < 1 ? 1 : 0;
+    if (Math.abs(bitmap.width - width) > rounding || Math.abs(bitmap.height - height) > rounding) {
       throw new Error('浏览器未按图片朝向和目标尺寸解码；请先导出已应用旋转的 PNG 或 JPG 后重试。');
     }
     for (let sizeAttempt = 0; sizeAttempt < 3; sizeAttempt += 1) {

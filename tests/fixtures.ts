@@ -23,6 +23,7 @@ export const rawFigureReport = {
   },
   panels: [{
     id: 'A',
+    source_panel_ids: ['A'],
     chart_type: '散点图',
     purpose: '测试',
     visible_elements: ['点'],

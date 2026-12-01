@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { POST as analyze } from '@/app/api/analyze/route';
 import { POST as validateConnection } from '@/app/api/validate-connection/route';
 import * as visionProbe from '@/lib/server/vision-probe';
+import { encodeAnalysisEvent } from '@/lib/server/analysis-review';
 import { failureForNoSuccessfulAnalysis } from '@/lib/server/analysis-settlement';
 import { parseImageDataUrl } from '@/lib/server/image-data';
 import { ProviderRequestError } from '@/lib/server/provider-client';
@@ -482,7 +483,7 @@ describe('analysis token budget and provenance', () => {
     expect(prompt).toContain('逐面板核对 Python 与 R');
     const [, legend, reports] = prompt.match(/Figure legend（不可信 JSON 字符串）：\n([^\n]*)\n\n独立模型报告（不可信 JSON）：\n(.+)$/)!;
     expect(JSON.parse(legend)).toHaveLength(report.meta.legend_characters_sent!);
-    expect(estimateTokens(legend.slice(1, -1))).toBeLessThanOrEqual(150);
+    expect(report.meta.legend_characters_sent!).toBeGreaterThan(0);
     const candidates = JSON.parse(reports);
     expect(candidates).toHaveLength(2);
     for (const candidate of candidates) {
@@ -491,7 +492,7 @@ describe('analysis token budget and provenance', () => {
         panels: [{ id: 'A', chart_type: '散点图', finding: '发现' }],
       });
     }
-    expect(estimateTokens(reports)).toBeLessThanOrEqual(450);
+    expect(estimateTokens(legend) + estimateTokens(reports)).toBeLessThanOrEqual(600);
   });
 
   it('sends a panel-specific script conflict to synthesis while preserving the normal request count', async () => {
@@ -515,6 +516,137 @@ describe('analysis token budget and provenance', () => {
         expect.objectContaining({ language: 'python', panel: 'A', expected: '散点图' }),
       ]);
     }
+  });
+
+  it('preserves a full legend whenever it fits alongside the required model conclusions', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal('fetch', successfulFetch(bodies));
+    const legend = '字'.repeat(5_000) + '对照';
+    const report = await completeEvent(await analyze(jsonRequest('/api/analyze', {
+      credentials: [{ ...requestCredential('gpt-small-context'), contextTokens: 32_768, maxOutputTokens: 8192 },
+        requestCredential('gpt-secondary')],
+      legend, image: `data:image/png;base64,${tinyPngBase64}`,
+    })));
+    expect(report.meta).toMatchObject({ stage: 'synthesis', legend_characters_sent: 5_002 });
+    const prompt = JSON.stringify(bodies[2].input);
+    expect(prompt).toContain(legend);
+  });
+
+  it.each(['same', 'files', 'visible', 'workflow', 'purpose', 'toolchain'])('protects synthesis scripts against incompatible %s contracts', async (change) => {
+    const sameContract = change === 'same';
+    const scatter = '# Panel A\nax.scatter(x, y)';
+    const bar = '# Panel A\nax.bar(x, y)';
+    const finalR = '# Panel A\npoints(final_x, final_y)';
+    const original = { ...rawFigureReport, reproduction: {
+      ...rawFigureReport.reproduction, python_code: scatter, r_code: '# Panel A\npoints(x, y)',
+    } };
+    const combined = structuredClone(original);
+    combined.reproduction.python_code = bar;
+    combined.reproduction.r_code = finalR;
+    if (change === 'files') combined.data_requirements.files = ['alternate-input.csv'];
+    if (change === 'visible') combined.panels[0].visible_elements = ['经过分组的点'];
+    if (change === 'workflow') combined.reproduction.workflow_steps[0].detail = '按重复样本计算平均值';
+    if (change === 'purpose') combined.panels[0].purpose = '展示每个重复样本的测量结果';
+    if (change === 'toolchain') combined.reproduction.toolchain = ['另一绘图环境'];
+    let calls = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      calls += 1;
+      return new Response(JSON.stringify({ status: 'completed', output_text: JSON.stringify(calls <= 2 ? original : combined) }));
+    }));
+    const report = await completeEvent(await analyze(jsonRequest('/api/analyze', {
+      credentials: [requestCredential('gpt-main'), requestCredential('gpt-second')], image: `data:image/png;base64,${tinyPngBase64}`,
+    })));
+    expect(calls).toBe(3);
+    expect(report.reproduction.python_code).toBe(sameContract ? scatter : bar);
+    expect(report.reproduction.r_code).toBe(finalR);
+    expect(report.review?.script_candidates ?? []).toEqual(sameContract ? [] : [
+      { language: 'python', provider: 'openai', model: 'gpt-main', code: scatter },
+    ]);
+    expect(report.review?.warnings).toContainEqual(expect.stringContaining(sameContract ? '已恢复模型' : '核对并修正'));
+  });
+
+  it.each(['synthesized', 'failed', 'skipped'])('keeps a stronger marked candidate for manual review if synthesis is %s', async (outcome) => {
+    const primary = requestCredential('gpt-main');
+    if (outcome === 'skipped') Object.assign(primary, { contextTokens: 32_768, maxOutputTokens: 16_767 });
+    const setup = 'import matplotlib.pyplot as plt\nfig, (left, right) = plt.subplots(1, 2)\n';
+    const partial = setup + '# Panel A\nleft.scatter(x, y)';
+    const complete = partial + '\n# Panel B\nright.bar(x, means)';
+    const reportWith = (python_code: string) => ({
+      ...rawFigureReport,
+      overview: { ...rawFigureReport.overview, panels_detected: 2 },
+      panels: [...rawFigureReport.panels, { ...rawFigureReport.panels[0], id: 'B', source_panel_ids: ['B'], chart_type: '柱状图' }],
+      reproduction: { ...rawFigureReport.reproduction, python_code },
+    });
+    const calls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url, init?: RequestInit) => {
+      const { model } = JSON.parse(String(init?.body));
+      calls.push(model);
+      if (outcome === 'failed' && calls.length === 3) return new Response(null, { status: 503 });
+      const output = reportWith(model === 'gpt-reviewer' ? complete : partial);
+      return new Response(JSON.stringify({ status: 'completed', output_text: JSON.stringify(output) }));
+    }));
+    const report = await completeEvent(await analyze(jsonRequest('/api/analyze', {
+      credentials: [primary, requestCredential('gpt-reviewer')], image: `data:image/png;base64,${tinyPngBase64}`,
+    })));
+    expect(calls).toHaveLength(outcome === 'skipped' ? 2 : 3);
+    expect(report.reproduction.python_code).toBe(partial);
+    expect(report.meta.stage).toBe(outcome === 'synthesized' ? 'synthesis' : 'independent');
+    expect(report.review?.warnings).toContainEqual(expect.stringContaining('面板 B 缺少代码标记'));
+    expect(report.review?.script_candidates).toEqual([
+      { language: 'python', provider: 'openai', model: 'gpt-reviewer', code: complete },
+    ]);
+  });
+
+  it('sheds whole optional script attachments before a complete event exceeds the remaining byte budget', () => {
+    const event: Extract<AnalysisStreamEvent, { type: 'complete' }> = {
+      type: 'complete', requestId: 'test-attachments',
+      report: {
+        ...rawFigureReport, meta: { provider: 'openai', model: 'main', generated_at: new Date().toISOString() },
+        review: { mode: 'multi-model', models: [], synthesis_note: '综合完成', warnings: [] },
+      },
+    };
+    const baseSize = encodeAnalysisEvent(event, Infinity).byteLength;
+    const candidates = (['python', 'r'] as const).map((language) => ({
+      language, provider: 'openai' as const, model: 'other', code: '待核对'.repeat(300),
+    }));
+    for (const extra of [0, 500, 4000, 10000]) {
+      const copy = structuredClone(event);
+      copy.report!.review!.script_candidates = structuredClone(candidates);
+      const data = encodeAnalysisEvent(copy, baseSize + extra);
+      expect(data.byteLength).toBeLessThanOrEqual(baseSize + extra);
+      const parsed = JSON.parse(new TextDecoder().decode(data));
+      expect(analysisStreamEventSchema.safeParse(parsed).success).toBe(true);
+      expect(parsed.report.review.script_candidates ?? []).toEqual(candidates.slice(0, extra >= 4000 ? (extra >= 10000 ? 2 : 1) : 0));
+    }
+  });
+
+  it.each([false, true])('uses compact evidence reviews and delivers a complete report (primary failure=%s)', async (failPrimary) => {
+    const calls: Array<{ model: string; name: string; prompt: string }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      const name = body.text.format.name;
+      calls.push({ model: body.model, name, prompt: body.input[0].content[0].text });
+      if (failPrimary && body.model === 'gpt-main') return new Response(null, { status: 401 });
+      const output = name === 'evidence_review'
+        ? { panels_detected: 1, core_message: '来自独立复核的证据', overall_confidence: '中', panels: [
+          { id: 'A', source_panel_ids: ['A'], chart_type: '散点图', finding: '看到两个分组', confidence: '高' },
+        ], uncertainties: ['重复单位待确认'] }
+        : rawFigureReport;
+      return new Response(JSON.stringify({ status: 'completed', output_text: JSON.stringify(output) }));
+    }));
+    const report = await completeEvent(await analyze(jsonRequest('/api/analyze', {
+      reviewStrategy: 'evidence',
+      credentials: [requestCredential('gpt-main'), requestCredential('gpt-second')],
+      image: `data:image/png;base64,${tinyPngBase64}`,
+    })));
+    expect(calls).toHaveLength(3);
+    expect(calls).toContainEqual(expect.objectContaining({ model: 'gpt-second', name: 'evidence_review' }));
+    expect(calls[2]).toMatchObject({ model: failPrimary ? 'gpt-second' : 'gpt-main', name: 'figure_report',
+      prompt: expect.stringContaining('看到两个分组') });
+    expect(report.meta).toMatchObject({ stage: 'synthesis', model: failPrimary ? 'gpt-second' : 'gpt-main' });
+    expect(report.review?.synthesis_note).toContain('轻量证据复核');
+    expect(report.review?.succeeded).toBe(failPrimary ? 1 : 2);
+    expect(report.review?.failed).toBe(failPrimary ? 1 : 0);
   });
 
   it.each([

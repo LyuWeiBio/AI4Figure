@@ -24,7 +24,7 @@ import {
 } from '@/lib/client/credential-vault';
 import { inspectFigure, prepareFigure } from '@/lib/client/image-pipeline';
 import { createLatestOperationGate } from '@/lib/client/latest-operation';
-import { clearWorkspace, isWorkspaceReset, loadWorkspace, resetCorruptWorkspace, saveWorkspace, WORKSPACE_BROADCAST_CHANNEL, WorkspaceConflictError, WorkspaceResetError, type WorkspaceVersion } from '@/lib/client/workspace-store';
+import { clearWorkspace, isWorkspaceReset, loadWorkspace, loadWorkspaceIfChanged, resetCorruptWorkspace, saveWorkspace, WORKSPACE_BROADCAST_CHANNEL, WorkspaceConflictError, WorkspaceResetError, type WorkspaceVersion } from '@/lib/client/workspace-store';
 import type { AnalysisPhase, ComparisonWorkspace, Confidence, ConnectionResult, EvidenceSource, FigurePanel, FigureReport, ModelCredential, ProviderId, ReasoningEffort, ReportTab, WorkspaceRecord } from '@/lib/types';
 
 const REPORT_TABS = [
@@ -508,6 +508,7 @@ function Intake({
   const [previewUrl, setPreviewUrl] = useState('');
   const [legend, setLegend] = useState('');
   const [reviewMode, setReviewMode] = useState(false);
+  const [evidenceReview, setEvidenceReview] = useState(false);
   const [reviewIds, setReviewIds] = useState<string[]>([]);
   const [selecting, setSelecting] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
@@ -627,6 +628,7 @@ function Intake({
         headers: { 'Content-Type': 'application/json', 'X-Request-Id': requestId },
         body: JSON.stringify({
           credentials: requestCredentials,
+          ...(reviewMode && evidenceReview ? { reviewStrategy: 'evidence' } : {}),
           legend,
           image: prepared.dataUrl,
         }),
@@ -711,7 +713,22 @@ function Intake({
             <button className="empty-model-button" type="button" onClick={onOpenSettings}><b>＋</b><span><strong>添加第一个模型配置</strong><small>支持 OpenAI、Claude、Gemini、Kimi 与兼容端点</small></span></button>
           )}
           {selected && <div className="selected-model-meta"><span className={`provider-dot provider-${selected.provider}`} />{PROVIDERS[selected.provider].label}<b>{selected.keyHint}</b></div>}
-          {reviewMode && credentials.length > 1 && <div className="review-model-list"><p>再选择 1–2 个模型进行交叉核对：</p>{credentials.filter((item) => item.id !== selectedCredential).map((credential) => { const active = reviewIds.includes(credential.id); return <button type="button" disabled={analyzing} aria-pressed={active} className={active ? 'active' : ''} onClick={() => toggleReviewCredential(credential.id)} key={credential.id}><i>{active ? '✓' : '+'}</i><span><strong>{credential.label}</strong><small>{credential.model}</small></span></button>; })}<small>每个模型会分别分析；失败模型不会丢弃其他已完成结果。</small></div>}
+          {reviewMode && credentials.length > 1 && (
+            <div className="review-model-list">
+              <p>再选择 1–2 个模型进行交叉核对</p>
+              {credentials.filter((item) => item.id !== selectedCredential).map((credential) => {
+                const active = reviewIds.includes(credential.id);
+                return <button type="button" disabled={analyzing} aria-pressed={active} className={active ? 'active' : ''} onClick={() => toggleReviewCredential(credential.id)} key={credential.id}>
+                  <i>{active ? '✓' : '+'}</i><span><strong>{credential.label}</strong><small>{credential.model}</small></span>
+                </button>;
+              })}
+              <label className="evidence-review-option">
+                <input type="checkbox" disabled={analyzing} checked={evidenceReview} onChange={(event) => setEvidenceReview(event.target.checked)} />
+                轻量复核
+              </label>
+              <small>{evidenceReview ? '复核模型只整理逐面板证据，主模型负责完整报告与代码。' : '每个模型独立生成完整报告与代码，再由主模型综合。'}</small>
+            </div>
+          )}
         </div>
 
         <div className="evidence-key"><span><i className="dot visible" />截图可见</span><span><i className="dot explicit" />Legend 明示</span><span><i className="dot inferred" />模型推断</span><span><i className="dot pending" />待确认</span></div>
@@ -730,6 +747,7 @@ function PanelCard({ panel }: { panel: FigurePanel }) {
   return (
     <article className="panel-card">
       <header><span className="panel-letter">{panel.id}</span><div><small>图表类型</small><h3>{panel.chart_type}</h3></div><ConfidenceBadge value={panel.confidence} /></header>
+      {panel.source_panel_ids?.length && (panel.source_panel_ids.length > 1 || panel.source_panel_ids[0] !== panel.id) && <p>包含原图面板 {panel.source_panel_ids.join('、')}</p>}
       <p className="panel-purpose">{panel.purpose}</p>
       <div className="panel-finding"><span>主要发现</span><p>{panel.finding}</p></div>
       <div className="panel-grid"><div><h4>可见元素</h4><BulletList items={panel.visible_elements} /></div><div><h4>视觉编码</h4><BulletList items={panel.encodings} /></div><div><h4>输入数据</h4><BulletList items={panel.input_data} /></div><div><h4>方法路径</h4><BulletList items={panel.methods} /></div></div>
@@ -743,6 +761,7 @@ function ReproductionReview({
   referenceImage,
   credentials,
   originalCredentialId,
+  reportMeta,
   defaultCredentialId,
   credentialReady,
   canUseCredentials,
@@ -753,6 +772,7 @@ function ReproductionReview({
   referenceImage: string;
   credentials: ModelCredential[];
   originalCredentialId: string;
+  reportMeta: FigureReport['meta'];
   defaultCredentialId: string;
   credentialReady: boolean;
   canUseCredentials: () => boolean;
@@ -765,7 +785,8 @@ function ReproductionReview({
   // Session keys end with the tab and re-added keys get new IDs, so the model
   // that wrote the report may be gone. The user then picks another saved
   // model explicitly; the label below always names the model that will run.
-  const originalAvailable = credentials.some((item) => item.id === originalCredentialId);
+  const originalAvailable = credentials.some((item) => item.id === originalCredentialId
+    && item.provider === reportMeta.provider && item.model === reportMeta.model);
   const comparisonCredentialId = credentials.some((item) => item.id === chosenCredentialId)
     ? chosenCredentialId
     : originalAvailable
@@ -884,6 +905,8 @@ function ReproductionReview({
   };
 
   const cancel = () => requestRef.current?.abort();
+  const scored = value.comparison?.dimensions.filter((dimension) => dimension.score !== null).length;
+  const comparisonMeta = value.comparison?.meta;
 
   return (
     <div className="reproduction-review" aria-busy={loading || preparing}>
@@ -893,16 +916,23 @@ function ReproductionReview({
         <article className={!value.candidateImage ? 'empty' : ''}><header><span>复现图</span><strong>{value.candidateName || '当前版本'}</strong></header>{value.candidateImage ? <img src={value.candidateImage} alt="待比对的复现 Figure" /> : <button type="button" disabled={preparing || loading} onClick={() => inputRef.current?.click()}><b>＋</b><span>{preparing ? '正在处理图片…' : '上传复现图'}</span><small>PNG、JPG、WEBP</small></button>}<input ref={inputRef} type="file" accept="image/png,image/jpeg,image/webp" disabled={preparing || loading} hidden onChange={(event) => { void chooseCandidate(event.target.files?.[0]); event.target.value = ''; }} />{value.candidateImage && <button className="replace-candidate" type="button" disabled={preparing || loading} onClick={() => inputRef.current?.click()}>更换图片</button>}</article>
       </div>
       {error && <div className="analysis-error" role="alert">{error}</div>}
-      {credentials.length > 0 && <label className="compare-model-picker"><span>对照模型</span><div className="select-wrap"><select value={comparisonCredentialId} disabled={loading || preparing} onChange={(event) => setChosenCredentialId(event.target.value)}>{credentials.map((item) => <option value={item.id} key={item.id}>{item.label} · {item.model}{item.id === originalCredentialId ? '（生成本报告的模型）' : ''}</option>)}</select><span aria-hidden="true">⌄</span></div></label>}
+      {credentials.length > 0 && <label className="compare-model-picker"><span>对照模型</span><div className="select-wrap"><select value={comparisonCredentialId} disabled={loading || preparing} onChange={(event) => setChosenCredentialId(event.target.value)}>{credentials.map((item) => <option value={item.id} key={item.id}>{item.label} · {item.model}{originalAvailable && item.id === originalCredentialId ? '（生成本报告的模型）' : ''}</option>)}</select><span aria-hidden="true">⌄</span></div></label>}
       {!originalAvailable && (credentials.length
-        ? <p className="control-note compare-model-note">生成本报告时使用的模型配置已删除或会话已结束；对照将使用上方所选模型，请确认后再开始。</p>
+        ? <p className="control-note compare-model-note">原报告由 {reportMeta.provider} / {reportMeta.model} 生成，其原配置已更改或不可用。本次对照将使用上方所选模型。</p>
         : <div className="analysis-error" role="alert">没有可用的模型配置：生成本报告时使用的配置已删除、会话密钥已过期或端点需要修复。请在模型设置中添加后再对照。</div>)}
       {phaseMessage && <div className="analysis-stage" role="status" aria-live="polite"><span>{phaseMessage}</span></div>}
       <div className="compare-actions"><button className="compare-button" type="button" disabled={!value.candidateImage || loading || preparing || !credential?.endpoint || !credentialReady} onClick={compare}>{loading ? <><i className="spinner" /> 正在比较两张图片…</> : !credentialReady ? '正在核对模型配置' : '开始对照'}</button>{loading && <button className="cancel-analysis" type="button" onClick={cancel}>取消对照</button>}</div>
 
       {value.comparison && <div className="comparison-results">
-        <section className="score-hero"><div className="score-ring"><strong>{value.comparison.overall_score}</strong><span>/ 100</span></div><div><span>模型估计分</span><h2>视觉差异概览</h2><p>{value.comparison.summary} 该分数仅用于排列修改优先级，不是客观测量结果。</p></div></section>
-        <section className="report-section"><div className="section-kicker">分项结果</div><h2>逐项对照</h2><div className="dimension-table">{value.comparison.dimensions.map((dimension, index) => <div key={index}><div className="dimension-score"><strong>{dimension.score}</strong><span>{dimension.name}</span><i><b style={{ width: `${dimension.score}%` }} /></i></div><div><span>参考图</span><p>{dimension.reference}</p></div><div><span>当前复现图</span><p>{dimension.candidate}</p></div><div className="dimension-fix"><span>{dimension.priority}优先级 · 修改建议</span><p>{dimension.fix}</p></div></div>)}</div></section>
+        <section className="score-hero"><div className="score-ring"><strong>{value.comparison.overall_score ?? '—'}</strong><span>{value.comparison.overall_score === null ? '覆盖不足' : '/ 100'}</span></div><div><span>{comparisonMeta ? `已评分 ${scored} / ${value.comparison.dimensions.length} 项` : '历史评分 · 覆盖范围未记录'}</span><h2>视觉差异概览</h2><p>{value.comparison.summary} 评分用于安排修改顺序。{comparisonMeta && '各项均可判断时，以分项平均值作为总分。'}</p></div></section>
+        {comparisonMeta ? <details className="comparison-provenance">
+          <summary>评分来源 · {comparisonMeta.provider} / {comparisonMeta.model}</summary>
+          <p>评分时间 <time dateTime={comparisonMeta.generated_at}>{comparisonMeta.generated_at}</time></p>
+          <p>对照提示词版本 <code>{comparisonMeta.prompt_version}</code></p>
+          <p>参考图 SHA-256 <code>{comparisonMeta.reference_sha256}</code></p>
+          <p>复现图 SHA-256 <code>{comparisonMeta.candidate_sha256}</code></p>
+        </details> : <p>本次历史评分未记录对照模型和图片摘要。</p>}
+        <section className="report-section"><div className="section-kicker">分项结果</div><h2>逐项对照</h2><div className="dimension-table">{value.comparison.dimensions.map((dimension, index) => <div key={index}><div className="dimension-score"><strong>{dimension.score ?? '待判断'}</strong><span>{dimension.name}</span>{dimension.score !== null && <i><b style={{ width: `${dimension.score}%` }} /></i>}</div><div><span>参考图</span><p>{dimension.reference}</p></div><div><span>当前复现图</span><p>{dimension.candidate}</p></div><div className="dimension-fix"><span>{dimension.priority}优先级 · 修改建议</span><p>{dimension.fix}</p></div></div>)}</div></section>
         <div className="content-grid two-column"><section className="report-section"><div className="section-kicker">优先处理</div><h2>优先修正项</h2><BulletList items={value.comparison.blocking_issues} tone="caution" /></section><section className="report-section"><div className="section-kicker">修改顺序</div><h2>下一轮修改顺序</h2><ol className="numbered-list">{value.comparison.next_iteration.map((item, index) => <li key={index}><span>{String(index + 1).padStart(2, '0')}</span><p>{item}</p></li>)}</ol></section></div>
         <section className="comparison-limit"><strong>结果说明</strong><p>{value.comparison.limitations.join('；')}</p></section>
       </div>}
@@ -924,6 +954,7 @@ function ReportWorkspace({ workspace, credentials, defaultCredentialId, credenti
     return workspace.activeTab;
   });
   const [codeLanguage, setCodeLanguage] = useState<'python' | 'r'>('python');
+  const scriptCandidate = report.review?.script_candidates?.find((item) => item.language === codeLanguage);
   const [copyState, setCopyState] = useState('复制完整分析');
   const [promptCopyState, setPromptCopyState] = useState('复制文本');
   const [codeCopyState, setCodeCopyState] = useState('复制代码');
@@ -1078,6 +1109,13 @@ function ReportWorkspace({ workspace, credentials, defaultCredentialId, credenti
                 <PanelCodeCheck key={codeLanguage + report.meta.generated_at} report={report} language={codeLanguage} />
                 <p className="untrusted-code-note" role="note"><strong>未经审查的模型生成代码</strong>可能含错误或被图片、legend 中的文字诱导出的恶意语句；运行前请逐行审阅，并在隔离环境中执行。</p>
                 <pre><code>{codeLanguage === 'python' ? report.reproduction.python_code : report.reproduction.r_code}</code></pre>
+                {scriptCandidate && <details className="script-candidate">
+                  <summary>查看独立候选脚本 · {scriptCandidate.provider} / {scriptCandidate.model}</summary>
+                  <p>请对照原图核对候选脚本的面板、数据字段和绘图参数，再渲染检查。</p>
+                  <button type="button" onClick={() => downloadTextFile(scriptCandidate.code,
+                    codeLanguage === 'python' ? 'figure-candidate.py' : 'figure-candidate.R')}>下载候选脚本</button>
+                  <pre><code>{scriptCandidate.code}</code></pre>
+                </details>}
                 <p className="export-spec"><strong>导出规格</strong>{report.reproduction.export_spec}</p>
               </section>
               <section className="report-section"><div className="section-kicker">准备清单</div><h2>最小复现清单</h2><div className="checklist">{[...new Set(report.minimum_checklist)].map((item) => <label key={item}><input type="checkbox" checked={workspace.checkedItems.includes(item)} onChange={(event) => updateWorkspace({ checkedItems: event.target.checked ? [...new Set([...workspace.checkedItems, item])] : workspace.checkedItems.filter((entry) => entry !== item) })} /><span>{item}</span></label>)}</div></section>
@@ -1107,7 +1145,7 @@ function ReportWorkspace({ workspace, credentials, defaultCredentialId, credenti
           )}
 
           {/* Stays mounted while hidden: unmounting would abort a running comparison whenever the user (or another tab) switches report tabs. */}
-          <div hidden={tab !== 'compare'}><ReproductionReview key={report.meta.generated_at} referenceImage={previewUrl} credentials={credentials} originalCredentialId={workspace.credentialId} defaultCredentialId={defaultCredentialId} credentialReady={credentialReady} canUseCredentials={canUseCredentials} credentialEpoch={credentialEpoch} value={workspace.comparison} onChange={(comparison) => updateWorkspace({ comparison })} /></div>
+          <div hidden={tab !== 'compare'}><ReproductionReview key={report.meta.generated_at} referenceImage={previewUrl} credentials={credentials} originalCredentialId={workspace.credentialId} reportMeta={report.meta} defaultCredentialId={defaultCredentialId} credentialReady={credentialReady} canUseCredentials={canUseCredentials} credentialEpoch={credentialEpoch} value={workspace.comparison} onChange={(comparison) => updateWorkspace({ comparison })} /></div>
         </div>
       </div>
     </main>
@@ -1417,14 +1455,19 @@ export default function Home() {
         if (!workspaceHydratedRef.current) {
           let restored: WorkspaceSnapshot;
           let recovered = false;
+          const deferred = intakeDraftActiveRef.current && !workspaceRef.current
+            && !pendingWorkspaceWriteRef.current && !workspaceConflictRecoveryRef.current
+            ? deferredWorkspaceVersionRef.current : null;
           try {
-            restored = await loadWorkspace();
+            const snapshot = deferred ? await loadWorkspaceIfChanged(deferred) : await loadWorkspace();
+            if (!snapshot) return;
+            restored = snapshot;
           } catch {
             await resetCorruptWorkspace();
             restored = await loadWorkspace();
             recovered = true;
           }
-          if (isWorkspaceReset(workspaceVersionRef.current, restored.version)) {
+          if (isWorkspaceReset(workspaceVersionRef.current ?? deferred, restored.version)) {
             applyWorkspaceReset(restored);
             return;
           }
@@ -1792,8 +1835,11 @@ export default function Home() {
       if (!observedVersion) return;
       reconcileActive = true;
       const mutation = workspaceMutationRef.current;
-      void loadWorkspace().then((restored) => {
-        if (!active || !sameWorkspaceVersion(workspaceVersionRef.current, observedVersion)) return;
+      const deferred = deferredWorkspaceVersionRef.current;
+      const known = !workspaceRef.current && intakeDraftActiveRef.current && deferred?.epoch === observedVersion.epoch
+        && deferred.revision > observedVersion.revision ? deferred : observedVersion;
+      void loadWorkspaceIfChanged(known).then((restored) => {
+        if (!restored || !active || !sameWorkspaceVersion(workspaceVersionRef.current, observedVersion)) return;
         if (isWorkspaceReset(observedVersion, restored.version)) {
           applyWorkspaceReset(restored);
           return;

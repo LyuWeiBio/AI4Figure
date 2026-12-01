@@ -15,7 +15,7 @@ it('copies the selected script, actual panel requirements and review findings in
   expect(data).toMatchObject({
     code: report.reproduction.python_code,
     panels: [{ id: 'A', chart_type: '散点图', encodings: ['颜色'] }],
-    review: [{ panel: 'A', result: '图型可能不符' }],
+    review: [{ panel: 'A', result: '图型或绘图区可能不符' }],
     visual_grammar: report.visual_grammar, data_requirements: report.data_requirements,
   });
   expect(prompt).not.toContain('unrelated-r-script');

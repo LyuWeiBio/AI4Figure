@@ -2,7 +2,7 @@ import type { FigureReport } from './types';
 
 export const panelCodeReviewLabels = {
   matched: '识别到对应图型',
-  mismatch: '图型可能不符',
+  mismatch: '图型或绘图区可能不符',
   unverified: '待人工核对',
 } as const;
 
@@ -12,6 +12,7 @@ type PanelCodeReview = {
   expected: string;
   status: keyof typeof panelCodeReviewLabels;
   detail: string;
+  missingSection?: true;
 };
 
 // Only unambiguous chart names and drawing calls belong here. In particular,
@@ -43,6 +44,7 @@ function panelKey(id: string) {
 // docstring, multi-line R string or quoted identifier cannot change ownership.
 function panelSections(code: string, language: Language) {
   const sections = new Map<string, number[] | null>();
+  const titles: Array<{ key: string; receiver: string; index?: string; line: number }> = [];
   const lines: string[] = [];
   let current: number[] | null = null;
   let delimiter = '';
@@ -54,6 +56,10 @@ function panelSections(code: string, language: Language) {
       current = sections.has(key) ? null : [];
       sections.set(key, current);
       continue;
+    }
+    if (language === 'python' && !delimiter) {
+      const title = /^\s*([A-Za-z_]\w*)(\[[\d, \t]+\])?\.set_title\(\s*(['"])([^'"\\]+)\3\s*[,)]/.exec(line);
+      if (title) titles.push({ key: panelKey(title[4]), receiver: title[1], index: title[2], line: lines.length });
     }
     let masked = '';
     for (let i = 0; i < line.length;) {
@@ -92,7 +98,7 @@ function panelSections(code: string, language: Language) {
     current?.push(lines.length);
     lines.push(masked);
   }
-  return { sections, lines };
+  return { sections, lines, titles };
 }
 
 function pythonInvokedLines(lines: string[]) {
@@ -120,11 +126,20 @@ function pythonInvokedLines(lines: string[]) {
   return lines.map((line, i) => owners[i] !== null && invoked.has(owners[i]) ? line : '');
 }
 
-function pythonOwners(lines: string[]) {
+function pythonOwners(lines: string[], source: string[]) {
   const pyplot = new Set(['matplotlib.pyplot']);
   const axes = new Set<string>();
   const figures = new Set<string>();
   const reassigned = new Set<string>();
+  const axisBindings = new Map<string, string>();
+  const assigned = new Set<string>();
+  const shadowed = new Set<string>();
+  for (const line of source) {
+    // A helper parameter or loop variable may stand for a different Axes on each invocation.
+    const targets = /^\s*(?:async\s+)?def\s+\w+\s*\(([^)]*)/.exec(line)?.[1]
+      ?? /^\s*for\s+(.+?)\s+in\s/.exec(line)?.[1];
+    if (targets) for (const name of targets.match(/[A-Za-z_]\w*/g) ?? []) shadowed.add(name);
+  }
   for (const line of lines) {
     const library = /^\s*(?:import\s+matplotlib\.pyplot|from\s+matplotlib\s+import\s+pyplot)(?:\s+as\s+(\w+))?\s*$/.exec(line);
     if (library) pyplot.add(library[1] ?? 'pyplot');
@@ -133,23 +148,37 @@ function pythonOwners(lines: string[]) {
     const names = assignment[1].match(/[A-Za-z_]\w*/g) ?? [];
     const [name, ...rest] = names;
     if (!name) continue;
+    for (const variable of names) {
+      if (assigned.has(variable)) reassigned.add(variable);
+      assigned.add(variable);
+    }
     const call = /^([\w.]+)\.([\w]+)\s*\(/.exec(assignment[2]);
     const fromPyplot = call && pyplot.has(call[1]) && !reassigned.has(call[1]);
     if (fromPyplot && /^(?:subplots|subplot_mosaic)$/.test(call[2]) && rest.length) {
       figures.add(name);
-      rest.forEach((axis) => axes.add(axis));
+      for (const axis of rest) {
+        axes.add(axis);
+        axisBindings.set(axis, axis);
+      }
     } else if (fromPyplot && call[2] === 'figure' && !rest.length) {
       figures.add(name);
     } else if (call && !rest.length && ((fromPyplot && /^(?:subplot|axes|gca)$/.test(call[2])) ||
                (figures.has(call[1]) && !reassigned.has(call[1]) && /^(?:add_subplot|add_axes|subplots|gca)$/.test(call[2])))) {
       axes.add(name);
+      // gca() can point to the same axes through several names or after a change of context.
+      if (call[2] !== 'gca') axisBindings.set(name, name);
     } else {
-      const indexed = /^([A-Za-z_]\w*)\[[\w,:§ \t]+\]\s*$/.exec(assignment[2]);
-      if (indexed && !rest.length && axes.has(indexed[1]) && !reassigned.has(indexed[1])) axes.add(name);
-      else names.forEach((name) => reassigned.add(name));
+      const alias = /^([A-Za-z_]\w*)(\[[\w,:§ \t]+\])?\s*$/.exec(assignment[2]);
+      if (alias && !rest.length && axes.has(alias[1]) && !reassigned.has(alias[1])) {
+        axes.add(name);
+        const binding = axisBindings.get(alias[1]);
+        const index = (alias[2] ?? '').replace(/\s/g, '');
+        if (binding && (!index || /^\[\d+(?:,\d+)*\]$/.test(index))) axisBindings.set(name, binding + index);
+      } else names.forEach((name) => reassigned.add(name));
     }
   }
-  return { inferred: new Set([...pyplot, ...axes]), reassigned };
+  for (const name of shadowed) axisBindings.delete(name);
+  return { inferred: new Set([...pyplot, ...axes]), reassigned, axisBindings };
 }
 
 function rPlotUsesPoints(args: string) {
@@ -178,16 +207,23 @@ function rPlotUsesPoints(args: string) {
 
 // A recognized layer plus another possible drawing layer is inconclusive.
 const unknownLayer = '?';
-function drawingFamilies(section: string, language: Language, owners: ReturnType<typeof pythonOwners> | null) {
+function axesDestination(owners: ReturnType<typeof pythonOwners>, receiver: string, subscript = '') {
+  const index = subscript.replace(/\s/g, '');
+  const binding = owners.axisBindings.get(receiver);
+  return binding && !owners.reassigned.has(receiver) && (!index || /^\[\d+(?:,\d+)*\]$/.test(index))
+    ? binding + index : unknownLayer;
+}
+
+function drawingFamilies(section: string, language: Language, owners: ReturnType<typeof pythonOwners> | null, destinations: Set<string>) {
   const result = new Set<string>();
   if (language === 'python' && owners) {
-    const calls = /(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*?)(?:\[[\w,:§ \t]+\])?\s*\.\s*([\w]+)\s*\(/g;
+    const calls = /(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*?)(\[[\w,:§ \t]+\])?\s*\.\s*([\w]+)\s*\(/g;
     for (const match of section.matchAll(calls)) {
       if (owners.reassigned.has(match[1])) continue;
       if (!/^(?:plt|pyplot|matplotlib\.pyplot|ax\d*|axes|axs|sns|seaborn|px|plotly\.express)$/.test(match[1])
           && !owners.inferred.has(match[1])) continue;
       const owner = /^(?:sns|seaborn)$/.test(match[1]) ? 'sns' : /^(?:px|plotly\.express)$/.test(match[1]) ? 'px' : 'mpl';
-      const method = match[2];
+      const method = match[3];
       const call = owner + '.' + method;
       // Positional format strings and linestyle options can turn plot() into
       // a scatter plot. Only the simple line-plot overload gives evidence here.
@@ -195,6 +231,7 @@ function drawingFamilies(section: string, language: Language, owners: ReturnType
         result.add(unknownLayer);
       } else if (callFamily.has(call)) {
         result.add(callFamily.get(call)!);
+        destinations.add(axesDestination(owners, match[1], match[2]));
       } else if (!/^(?:set(?:_\w+)?|get_\w+|subplots?|figure|tight_layout|subplots_adjust|savefig|show|close|legend|grid|tick_params|xticks|yticks|xlabel|ylabel|xlim|ylim|title|text|annotate|despine|color_palette)$/.test(method)) {
         result.add(unknownLayer);
       }
@@ -220,24 +257,48 @@ function drawingFamilies(section: string, language: Language, owners: ReturnType
 export function reviewPanelCode(panels: FigureReport['panels'], code: string, language: Language): PanelCodeReview[] {
   // The report contract caps each script at 60,000 characters. A truncated
   // scan could miss a later duplicate anchor or conflicting layer.
-  const { sections, lines } = panelSections(code.length <= 60_000 ? code : '', language);
+  const { sections, lines, titles } = panelSections(code.length <= 60_000 ? code : '', language);
   const inspected = language === 'python' ? pythonInvokedLines(lines) : lines;
-  const owners = language === 'python' ? pythonOwners(inspected) : null;
+  const owners = language === 'python' ? pythonOwners(inspected, lines) : null;
   const keys = panels.map((panel) => panelKey(panel.id));
-  return panels.map((panel, i) => {
+  const panelsByAxis = new Map<string, number[]>();
+  const checks = panels.map((panel, i): PanelCodeReview => {
     const key = keys[i];
     const base = { panelId: panel.id, expected: panel.chart_type };
     const section = sections.get(key);
     if (!key || !/^[\p{L}\p{N}_.]+$/u.test(key) || keys.indexOf(key) !== keys.lastIndexOf(key) || !section) {
-      return { ...base, status: 'unverified', detail: '无法将面板唯一对应到代码段。请核对面板 ID 和单独一行的 # Panel 标记。' };
+      return { ...base, status: 'unverified', ...(section === undefined ? { missingSection: true as const } : {}), detail: '无法将面板唯一对应到代码段。请核对面板 ID 和单独一行的 # Panel 标记。' };
     }
     const expected = expectedFamily(panel.chart_type);
     if (!expected) return { ...base, status: 'unverified', detail: '此图型需要人工核对其绘制方式。' };
-    const observed = drawingFamilies(section.map((index) => inspected[index]).join('\n'), language, owners);
+    const destinations = new Set<string>();
+    const observed = drawingFamilies(section.map((index) => inspected[index]).join('\n'), language, owners, destinations);
+    if (destinations.size === 1 && !destinations.has(unknownLayer)) {
+      const [axis] = destinations;
+      const indexes = panelsByAxis.get(axis) ?? [];
+      indexes.push(i);
+      panelsByAxis.set(axis, indexes);
+      if (owners) {
+        const titled = new Set(titles.filter((title) => title.key === key && inspected[title.line])
+          .map((title) => axesDestination(owners, title.receiver, title.index)));
+        if (titled.size === 1 && !titled.has(unknownLayer) && !titled.has(axis)) {
+          return { ...base, status: 'mismatch', detail: `面板标题位于 ${[...titled][0]}，该段绘图调用却使用 ${axis}。请核对绘图区归属。` };
+        }
+      }
+    }
     if (observed.size !== 1 || observed.has(unknownLayer)) {
       return { ...base, status: 'unverified', detail: '代码段中的绘图调用不足以判定单一图型。' };
     }
     const [drawn] = observed;
     return { ...base, status: drawn === expected.label ? 'matched' : 'mismatch', detail: `在此代码段识别到${drawn}的绘图调用。` };
   });
+  for (const [axis, indexes] of panelsByAxis) {
+    if (indexes.length < 2) continue;
+    const panelIds = indexes.map((i) => panels[i].id).join('、');
+    for (const i of indexes) {
+      checks[i].status = 'mismatch';
+      checks[i].detail += ` 面板 ${panelIds} 的绘图调用共用绘图区 ${axis}，请核对拼版。`;
+    }
+  }
+  return checks;
 }

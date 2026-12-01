@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { IDBKeyRange, indexedDB } from 'fake-indexeddb';
-import { clearWorkspace, isWorkspaceReset, loadWorkspace, resetCorruptWorkspace, saveWorkspace, WorkspaceConflictError, WorkspaceResetError } from '@/lib/client/workspace-store';
+import { IDBKeyRange, IDBObjectStore, indexedDB } from 'fake-indexeddb';
+import { clearWorkspace, isWorkspaceReset, loadWorkspace, loadWorkspaceIfChanged, resetCorruptWorkspace, saveWorkspace, WorkspaceConflictError, WorkspaceResetError } from '@/lib/client/workspace-store';
 import type { WorkspaceRecord } from '@/lib/types';
 import { rawFigureReport, tinyPngBase64 } from './fixtures';
 
@@ -33,7 +33,7 @@ function workspace(): WorkspaceRecord {
 
 function putRaw(value: unknown) {
   return new Promise<void>((resolve, reject) => {
-    const open = indexedDB.open(databaseName, 1);
+    const open = indexedDB.open(databaseName);
     open.onupgradeneeded = () => open.result.createObjectStore('sessions');
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
@@ -72,6 +72,29 @@ describe('workspace revision storage', () => {
     expect(isWorkspaceReset(version, clearedVersion)).toBe(true);
     await expect(saveWorkspace(workspace(), version)).rejects.toBeInstanceOf(WorkspaceResetError);
     await expect(loadWorkspace()).resolves.toEqual({ record: null, version: clearedVersion });
+  });
+
+  it('checks unchanged revisions without materializing the report or either image', async () => {
+    const first = await loadWorkspace();
+    const current = await saveWorkspace(workspace(), first.version);
+    const read = vi.spyOn(IDBObjectStore.prototype, 'get');
+    try {
+      await expect(loadWorkspaceIfChanged(current)).resolves.toBeNull();
+      expect(read).not.toHaveBeenCalled();
+      await expect(loadWorkspaceIfChanged(first.version)).resolves.toMatchObject({ version: current, record: workspace() });
+      expect(read).toHaveBeenCalledOnce();
+      await deleteDatabase();
+      const reset = await loadWorkspaceIfChanged(current);
+      expect(reset?.record).toBeNull();
+      expect(reset!.version.epoch).not.toBe(current.epoch);
+    } finally { read.mockRestore(); }
+  });
+
+  it('builds the revision index from an existing v1 database without rewriting its epoch', async () => {
+    const version = { epoch: 'existing', revision: 3 };
+    await putRaw({ kind: 'ai4figure-workspace-envelope-v2', ...version, record: workspace() });
+    await expect(loadWorkspaceIfChanged(version)).resolves.toBeNull();
+    await expect(loadWorkspace()).resolves.toMatchObject({ version, record: workspace() });
   });
 
   it('rejects stale writes after physical storage reset even when revision numbers collide', async () => {

@@ -31,6 +31,7 @@ export type ModelCredential = CredentialProfile & { apiKey: string };
 
 export type FigurePanel = {
   id: string;
+  source_panel_ids?: string[];
   chart_type: string;
   purpose: string;
   visible_elements: string[];
@@ -57,12 +58,22 @@ export type FigureReportProvenance = {
   legend_characters_sent: number;
 };
 
+export type ScriptCandidate = {
+  language: 'python' | 'r';
+  provider: ProviderId;
+  model: string;
+  code: string;
+};
+
+export const MAX_ANALYSIS_STREAM_BYTES = 2_000_000;
+
 export type FigureReport = {
   meta: { provider: ProviderId; model: string; generated_at: string; notices?: string[] } & Partial<FigureReportProvenance>;
   review?: {
     mode: 'multi-model';
     models: Array<{ provider: ProviderId; model: string; confidence: Confidence; core_message: string }>;
     synthesis_note: string;
+    script_candidates?: ScriptCandidate[];
     warnings?: string[];
     requested?: number;
     succeeded?: number;
@@ -137,11 +148,19 @@ export type FigureReport = {
 };
 
 export type ComparisonReport = {
-  overall_score: number;
+  meta?: {
+    provider: ProviderId;
+    model: string;
+    generated_at: string;
+    prompt_version: string;
+    reference_sha256: string;
+    candidate_sha256: string;
+  };
+  overall_score: number | null;
   summary: string;
   dimensions: Array<{
     name: string;
-    score: number;
+    score: number | null;
     reference: string;
     candidate: string;
     fix: string;

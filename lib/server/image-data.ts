@@ -284,8 +284,16 @@ export function parseImageDataUrl(value: string, options?: { maxBytes?: number; 
   const maxBytes = options?.maxBytes ?? 4_800_000;
   if (decodedBytes > maxBytes) throw new ImageInputError('图片处理后仍然过大，请上传更小的截图。', 413, 'IMAGE_TOO_LARGE');
 
-  const decoded = atob(base64);
-  const bytes = Uint8Array.from(decoded, (character) => character.charCodeAt(0));
+  // The grammar and decoded size have already been checked. Use Node's native
+  // decoder, with a preallocated byte array on runtimes without Buffer.
+  let bytes: Uint8Array;
+  if (typeof Buffer !== 'undefined') {
+    bytes = Buffer.from(base64, 'base64');
+  } else {
+    const decoded = atob(base64);
+    bytes = new Uint8Array(decoded.length);
+    for (let index = 0; index < decoded.length; index++) bytes[index] = decoded.charCodeAt(index);
+  }
   if (bytes.length !== decodedBytes) throw new ImageInputError('图片编码长度无效，请重新导出截图。');
   const dimensions = imageDimensions(mimeType, bytes);
   if (!dimensions || !dimensions.width || !dimensions.height) {

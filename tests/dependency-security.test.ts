@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { analysisStreamEventSchema } from '@/lib/runtime-schemas';
 import {
   COMPARISON_JSON_SCHEMA,
+  comparisonDimensions,
   FIGURE_REPORT_JSON_SCHEMA,
   VISION_PROBE_JSON_SCHEMA,
   figureModelOutputSchema,
@@ -17,8 +18,8 @@ describe('security dependency updates preserve validation contracts', () => {
   // JSON.stringify order is deliberate: the wire schema also feeds promptVersion.
   // Review a real schema change before updating these baseline digests.
   it.each([
-    ['figure', FIGURE_REPORT_JSON_SCHEMA, '96008fcd9184d52b73a4be5e3cdb7603e403f6abdc94bef8e46924e3010a9080'],
-    ['comparison', COMPARISON_JSON_SCHEMA, 'db8b5311aa24350f09677b50387d6e3d4b1b114705ceafb623fdce4f4e920106'],
+    ['figure', FIGURE_REPORT_JSON_SCHEMA, '9eefbfe89907da757c53ba796bab9f31fcb5641b7aaa117e12cdd65a384a867a'],
+    ['comparison', COMPARISON_JSON_SCHEMA, '4a515ecd92aa32392525b3a86e118cc87aedc4c652c5fd20810223cba09e716b'],
     ['vision probe', VISION_PROBE_JSON_SCHEMA, '0402db7689362f3f1543b0ef7cbc098bd71d44260fa77d8ddacd7151a1bdc0b0'],
   ] as const)('preserves the exact serialized %s provider schema', (_name, schema, serializeSHA256) => {
     expect(createHash('sha256').update(JSON.stringify(schema)).digest('hex')).toBe(serializeSHA256);
@@ -51,8 +52,9 @@ describe('security dependency updates preserve validation contracts', () => {
     const panels = Array.from({ length: 13 }, (_, index) => ({
       ...rawFigureReport.panels[0],
       id: String(index + 1),
+      source_panel_ids: [String(index + 1)],
     }));
-    expect(figureModelOutputSchema.safeParse({ ...rawFigureReport, panels: panels.slice(0, 12) }).success).toBe(true);
+    expect(figureModelOutputSchema.safeParse({ ...rawFigureReport, overview: { ...rawFigureReport.overview, panels_detected: 12 }, panels: panels.slice(0, 12) }).success).toBe(true);
     const result = figureModelOutputSchema.safeParse({ ...rawFigureReport, panels });
     expect(result.success).toBe(false);
     if (result.success) throw new Error('A thirteenth panel unexpectedly passed validation');
@@ -103,7 +105,8 @@ describe('security dependency updates preserve validation contracts', () => {
     const comparison = {
       overall_score: 80,
       summary: '测试比较结果',
-      dimensions: [{ name: '布局', score: 80, reference: '参考', candidate: '候选', fix: '调整间距', priority: '中' }],
+      dimensions: comparisonDimensions.map((name) => ({ name, score: 80, reference: '参考', candidate: '候选', fix: '调整间距', priority: '中' })),
+      meta: { ...report.meta, prompt_version: 'sha256:0123456789abcdef', reference_sha256: 'a'.repeat(64), candidate_sha256: 'b'.repeat(64) },
       blocking_issues: [],
       next_iteration: [],
       limitations: [],

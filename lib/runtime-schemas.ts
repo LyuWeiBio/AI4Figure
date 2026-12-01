@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { comparisonModelOutputSchema, figureModelOutputSchema } from './server/report-schemas';
+import { comparisonModelOutputSchema, comparisonOverallScore, panelCoverageProblem, storedFigureFields, legacyComparisonSchema } from './server/report-schemas';
 
 const provider = z.enum(['openai', 'anthropic', 'gemini', 'kimi', 'compatible']);
 const confidence = z.enum(['高', '中', '低']);
@@ -24,7 +24,7 @@ export const connectionResultSchema = z.object({
   }).strict(),
 }).strict();
 
-export const figureReportSchema = figureModelOutputSchema.extend({
+const reportFields = storedFigureFields.extend({
   meta: z.object({
     provider,
     model: z.string().trim().min(1).max(160),
@@ -50,6 +50,12 @@ export const figureReportSchema = figureModelOutputSchema.extend({
       core_message: z.string().trim().min(1).max(12_000),
     }).strict()).max(3),
     synthesis_note: z.string().trim().min(1).max(4_000),
+    script_candidates: z.array(z.object({
+      language: z.enum(['python', 'r']),
+      provider,
+      model: z.string().trim().min(1).max(160),
+      code: z.string().trim().min(1).max(60_000),
+    }).strict()).max(2).optional(),
     warnings: z.array(z.string().trim().min(1).max(4_000)).max(12).optional(),
     requested: z.number().int().min(1).max(3).optional(),
     succeeded: z.number().int().min(1).max(3).optional(),
@@ -57,7 +63,34 @@ export const figureReportSchema = figureModelOutputSchema.extend({
   }).strict().optional(),
 }).strict();
 
-export const comparisonReportSchema = comparisonModelOutputSchema;
+export const figureReportSchema = reportFields.superRefine((report, ctx) => {
+  const issue = panelCoverageProblem(report);
+  if (issue) ctx.addIssue({ code: 'custom', path: ['panels'], message: issue });
+});
+
+const storedFigureReportSchema = reportFields.transform((report) => {
+  const issue = panelCoverageProblem(report);
+  if (!issue) return report;
+  const notice = `面板覆盖待核对：${issue}`;
+  const notices = report.meta.notices ?? [];
+  return notices.includes(notice) ? report : {
+    ...report, meta: { ...report.meta, notices: [...notices.slice(0, 11), notice] },
+  };
+});
+
+export const comparisonReportSchema = comparisonModelOutputSchema.extend({
+  overall_score: z.number().int().min(0).max(100).nullable(),
+  meta: z.object({
+    provider,
+    model: z.string().trim().min(1).max(160),
+    generated_at: z.string().datetime(),
+    prompt_version: z.string().regex(/^sha256:[0-9a-f]{16}$/),
+    reference_sha256: sha256,
+    candidate_sha256: sha256,
+  }).strict(),
+}).strict().refine((comparison) => comparison.overall_score === comparisonOverallScore(comparison.dimensions), {
+  path: ['overall_score'], message: '总分须与分项评分和覆盖范围一致。',
+});
 
 export const analysisStreamEventSchema = z.discriminatedUnion('type', [
   z.object({
@@ -92,7 +125,7 @@ export const analysisStreamEventSchema = z.discriminatedUnion('type', [
 
 export const workspaceRecordSchema = z.object({
   version: z.literal(1),
-  report: figureReportSchema,
+  report: storedFigureReportSchema,
   referenceImage: dataImage,
   credentialId: z.string().min(1).max(120),
   activeTab: z.enum(['overview', 'panels', 'methods', 'reproduce', 'prompt', 'validate', 'compare']),
@@ -100,7 +133,7 @@ export const workspaceRecordSchema = z.object({
   comparison: z.object({
     candidateImage: z.union([z.literal(''), dataImage]),
     candidateName: z.string().max(512),
-    comparison: comparisonReportSchema.nullable(),
+    comparison: z.union([comparisonReportSchema, legacyComparisonSchema]).nullable(),
   }).strict(),
   updatedAt: z.string().min(1).max(80),
 }).strict();

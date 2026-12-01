@@ -44,11 +44,18 @@ function leaves(value: unknown): string[] {
 }
 
 describe('Markdown export', () => {
+  it('keeps an independent candidate distinct from the primary code and identifies its author', () => {
+    const candidate = { language: 'python' as const, provider: 'compatible' as const, model: 'reviewer', code: '# Panel A\nplt.scatter(x,y)' };
+    const markdown = reportToMarkdown({ ...report, review: { ...report.review!, script_candidates: [candidate] } });
+    expect(markdown).toContain('### 独立候选脚本 · Python · compatible / reviewer');
+    expect(markdown).toContain(candidate.code);
+    expect(markdown).toContain(report.reproduction.python_code);
+  });
   it('keeps independent Python and R diagnostics attached to the correct panel', () => {
     const fixture = { ...report, panels: [{ ...report.panels[0], id: 'A', chart_type: '散点图' }],
       reproduction: { ...report.reproduction, python_code: '# Panel A\nax.bar(x,y)', r_code: '# Panel A\npoints(x,y)' } };
     const markdown = reportToMarkdown(fixture);
-    expect(markdown).toContain('| Python | A | 散点图 | 图型可能不符 |');
+    expect(markdown).toContain('| Python | A | 散点图 | 图型或绘图区可能不符 |');
     expect(markdown).toContain('| R | A | 散点图 | 识别到对应图型 |');
     expect(reportToMarkdown(report)).toContain('待人工核对');
   });

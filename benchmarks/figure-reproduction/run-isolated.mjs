@@ -23,26 +23,15 @@ function localDockerHost(run) {
   return host;
 }
 
-export function evaluateCandidate(args, run = spawnSync) {
-  const [language, image, script] = args;
-  if (args.length !== 3 || !['python', 'r'].includes(language) || !image || image.startsWith('-') || !script) throw new Error(usage);
-  const command = language === 'python' ? ['python3', '-I', '-B'] : ['Rscript', '--vanilla'];
-  const input = statSync(script);
-  if (!input.isFile() || input.size > 256 * 1024) throw new Error('The candidate must be a file of at most 256 KiB.');
-  const host = localDockerHost(run);
-  const scratch = mkdtempSync(join(tmpdir(), 'ai4figure-candidate-'));
-  const inputs = join(scratch, 'inputs');
+function renderCandidate({ run, host, image, source, filename, command, scratch, dataset }) {
   const name = `ai4figure-benchmark-${randomUUID()}`;
-  const filename = language === 'python' ? 'candidate.py' : 'candidate.R';
+  const inputs = join(scratch, dataset);
+  mkdirSync(inputs);
+  copyFileSync(source, join(inputs, filename));
+  copyFileSync(join(directory, dataset), join(inputs, 'data.csv'));
+  for (const file of [filename, 'data.csv']) chmodSync(join(inputs, file), 0o444);
+  chmodSync(inputs, 0o755);
   try {
-    if (scratch.includes(',')) throw new Error('Use a temporary directory with no comma in its path.');
-    // Only the two input files are visible in the bind mount. The candidate
-    // never receives a writable host directory or the Docker socket.
-    mkdirSync(inputs);
-    copyFileSync(script, join(inputs, filename));
-    copyFileSync(join(directory, 'data.csv'), join(inputs, 'data.csv'));
-    for (const file of [filename, 'data.csv']) chmodSync(join(inputs, file), 0o444);
-    chmodSync(inputs, 0o755);
     const rendered = run('docker', [
       '--host', host, 'run', '--pull=never', '--rm', '--name', name,
       '--network=none', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges=true',
@@ -56,18 +45,40 @@ export function evaluateCandidate(args, run = spawnSync) {
       'render', ...command, `/input/${filename}`, '/input/data.csv', '/tmp/figure.svg',
     ], { timeout: 60_000, killSignal: 'SIGKILL', maxBuffer: maxOutput });
     if (rendered.status !== 0 || rendered.error || !rendered.stdout.length || rendered.stdout.length > maxOutput) {
-      throw new Error('Rendering failed. Check the local image, script arguments, SVG export, time and size limits.');
+      throw new Error(`Rendering failed for ${dataset}. Check the local image, script arguments, SVG export, time and size limits.`);
     }
-    const candidate = join(scratch, 'figure.svg');
+    const candidate = join(scratch, `${dataset}.svg`);
     writeFileSync(candidate, rendered.stdout, { mode: 0o600, flag: 'wx' });
-    const checked = run('python3', ['-I', join(directory, 'check.py'), candidate], {
-      stdio: 'inherit', timeout: 10_000, killSignal: 'SIGKILL',
+    return candidate;
+  } finally {
+    // A disconnected or timed-out Docker CLI can leave its container running.
+    run('docker', ['--host', host, 'rm', '--force', name], { stdio: 'ignore', timeout: 5_000 });
+  }
+}
+
+export function evaluateCandidate(args, run = spawnSync) {
+  const [language, image, script] = args;
+  if (args.length !== 3 || !['python', 'r'].includes(language) || !image || image.startsWith('-') || !script) throw new Error(usage);
+  const command = language === 'python' ? ['python3', '-I', '-B'] : ['Rscript', '--vanilla'];
+  const input = statSync(script);
+  if (!input.isFile() || input.size > 256 * 1024) throw new Error('The candidate must be a file of at most 256 KiB.');
+  const host = localDockerHost(run);
+  const scratch = mkdtempSync(join(tmpdir(), 'ai4figure-candidate-'));
+  const filename = language === 'python' ? 'candidate.py' : 'candidate.R';
+  try {
+    if (scratch.includes(',')) throw new Error('Use a temporary directory with no comma in its path.');
+    // Run the same script twice. Each fresh container sees just its own read-only CSV and script.
+    const source = join(scratch, filename);
+    copyFileSync(script, source);
+    const options = { run, host, image, source, filename, command, scratch };
+    const reference = renderCandidate({ ...options, dataset: 'data.csv' });
+    const variation = renderCandidate({ ...options, dataset: 'data-variation.csv' });
+    const checked = run('python3', ['-I', join(directory, 'check.py'), reference, '--variation', variation], {
+      stdio: 'inherit', timeout: 20_000, killSignal: 'SIGKILL',
     });
     if (checked.error) throw new Error('SVG evaluation could not finish. Check Python 3 and the output complexity.');
     return checked.status ?? 2;
   } finally {
-    // A disconnected or timed-out Docker CLI can leave its container running.
-    run('docker', ['--host', host, 'rm', '--force', name], { stdio: 'ignore', timeout: 5_000 });
     rmSync(scratch, { recursive: true, force: true });
   }
 }

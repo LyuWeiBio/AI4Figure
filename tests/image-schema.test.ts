@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { parseCredential } from '@/lib/server/credential-input';
 import { ImageInputError, parseImageDataUrl } from '@/lib/server/image-data';
 import { tinyPngBase64 } from './fixtures';
+import { figureReportSchema, workspaceRecordSchema } from '@/lib/runtime-schemas';
 import { comparisonModelOutputSchema, figureModelOutputSchema, parseModelOutput } from '@/lib/server/report-schemas';
 import { normalizeReport, redactSensitiveText } from '@/lib/server/report-normalize';
 import { createVisionProbes } from '@/lib/server/vision-probe';
@@ -63,6 +64,14 @@ describe('image input validation', () => {
 
   it('reads actual image dimensions from a valid PNG', () => {
     expect(parseImageDataUrl(png)).toMatchObject({ mimeType: 'image/png', width: 48, height: 48 });
+  });
+
+  it('validates the same image on runtimes without Node Buffer', () => {
+    const native = parseImageDataUrl(png);
+    vi.stubGlobal('Buffer', undefined);
+    try {
+      expect(parseImageDataUrl(png)).toEqual(native);
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it('rejects a MIME declaration that does not match the bytes', () => {
@@ -229,6 +238,37 @@ describe('image input validation', () => {
 describe('strict model output validation', () => {
   it('accepts a complete report', () => {
     expect(parseModelOutput(figureModelOutputSchema, rawFigureReport).overview.title).toBe('测试 Figure');
+  });
+
+  it('requires unique coverage of each source panel, including grouped reports', () => {
+    const panel = rawFigureReport.panels[0];
+    const withPanels = (count: number, panels: Array<typeof panel>) => ({
+      ...rawFigureReport, overview: { ...rawFigureReport.overview, panels_detected: count }, panels,
+    });
+    expect(figureModelOutputSchema.safeParse(withPanels(2, [panel])).success).toBe(false);
+    expect(figureModelOutputSchema.safeParse(withPanels(2, [panel, { ...panel, id: 'ａ', source_panel_ids: ['ａ'] }])).success).toBe(false);
+    expect(figureModelOutputSchema.safeParse(withPanels(2, [panel, { ...panel, id: 'B' }])).success).toBe(false);
+    const group = { ...panel, id: 'group1', source_panel_ids: Array.from('ABCDEFGHIJKLM') };
+    expect(figureModelOutputSchema.safeParse(withPanels(13, [group])).success).toBe(true);
+    expect(figureModelOutputSchema.safeParse(withPanels(14, [group])).success).toBe(false);
+  });
+
+  it('rejects incomplete live reports while keeping old workspaces readable with a coverage notice', () => {
+    const { source_panel_ids, ...legacyPanel } = rawFigureReport.panels[0];
+    expect(source_panel_ids).toEqual(['A']);
+    const report = {
+      ...rawFigureReport, panels: [legacyPanel], overview: { ...rawFigureReport.overview, panels_detected: 2 },
+      meta: { provider: 'openai', model: 'test-model', generated_at: new Date().toISOString() },
+    };
+    expect(figureReportSchema.safeParse(report).success).toBe(false);
+    const restored = workspaceRecordSchema.parse({
+      version: 1, report, referenceImage: `data:image/png;base64,${tinyPngBase64}`,
+      credentialId: 'model', activeTab: 'overview', checkedItems: [],
+      comparison: { candidateImage: '', candidateName: '', comparison: null },
+      updatedAt: report.meta.generated_at,
+    });
+    expect(restored.report.meta.notices).toContainEqual(expect.stringContaining('面板覆盖待核对'));
+    expect(workspaceRecordSchema.parse(restored)).toEqual(restored);
   });
 
   it('rejects missing and extra keys instead of fabricating defaults', () => {

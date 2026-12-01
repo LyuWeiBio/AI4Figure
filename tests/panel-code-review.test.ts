@@ -58,6 +58,25 @@ describe('panel code review', () => {
     expect(grade('ax = other_object\n# Panel A\nax.scatter(x, y)')).toBe('unverified');
   });
 
+  it('flags two panels drawn on the same explicit axes, including indexed aliases', () => {
+    const setup = 'import matplotlib.pyplot as plt\nfig, axes = plt.subplots(1, 2)\nleft = axes[0]\n';
+    const code = setup + '# Panel A\nleft.scatter(x, y)\n# Panel B\naxes[0].bar(x, y)';
+    const checks = reviewPanelCode(panels, code, 'python');
+    expect(checks.map((c) => c.status)).toEqual(['mismatch', 'mismatch']);
+    expect(checks[1].detail).toContain('共用绘图区 axes[0]');
+    expect(reviewPanelCode(panels, code.replace('axes[0].bar', 'axes[1].bar'), 'python')
+      .map((c) => c.status)).toEqual(['matched', 'matched']);
+    expect(reviewPanelCode(panels, code.replace('axes[0].bar', 'axes[i].bar'), 'python')[1].detail).not.toContain('共用绘图区');
+  });
+
+  it('detects swapped axes when their titles explicitly identify the intended panels', () => {
+    const source = readFileSync(new URL('../benchmarks/figure-reproduction/render-reference.py', import.meta.url), 'utf8');
+    const swapped = source.replace('left.scatter(', 'right.scatter(').replace('right.bar(', 'left.bar(');
+    const checks = reviewPanelCode(panels, swapped, 'python');
+    expect(checks.map((c) => c.status)).toEqual(['mismatch', 'mismatch']);
+    expect(checks[0].detail).toContain('标题位于 left');
+  });
+
   it('does not treat a Python helper definition as drawing evidence without a direct invocation', () => {
     const code = 'def render():\n    # Panel A\n    ax.scatter(x, y)\n';
     expect(reviewPanelCode(panels, code, 'python')[0].status).toBe('unverified');

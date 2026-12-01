@@ -78,13 +78,23 @@ function provenanceLines(meta: FigureReport['meta']) {
 function comparisonSection({ candidateName, comparison }: ComparisonWorkspace) {
   if (!comparison) return '';
   const dimensions = comparison.dimensions.map((item) =>
-    `| ${markdownTableCell(item.name)} | ${item.score} | ${markdownTableCell(item.reference)} | ${markdownTableCell(item.candidate)} | ${item.priority} | ${markdownTableCell(item.fix)} |`
+    `| ${markdownTableCell(item.name)} | ${item.score ?? '无法判断'} | ${markdownTableCell(item.reference)} | ${markdownTableCell(item.candidate)} | ${item.priority} | ${markdownTableCell(item.fix)} |`
   ).join('\n');
+  const meta = comparison.meta;
+  const source = meta ? [
+    `- 评分模型：${meta.provider} / ${inlineText(meta.model)}`,
+    `- 评分时间：${meta.generated_at}`,
+    `- 对照提示词版本：${meta.prompt_version}`,
+    `- 参考图 SHA-256：${meta.reference_sha256}`,
+    `- 复现图 SHA-256：${meta.candidate_sha256}`,
+    `- 已评分维度：${comparison.dimensions.filter((item) => item.score !== null).length} / ${comparison.dimensions.length}`,
+  ].join('\n') : '- 历史评分未记录对照模型、图片摘要和维度覆盖范围。';
   return `
 ## 图像对照
 
 - 复现图：${continued(candidateName || '当前版本')}
-- 视觉相似度（模型估计）：${comparison.overall_score} / 100
+- 视觉相似度（模型估计）：${comparison.overall_score === null ? '覆盖不足，未计算总分' : `${comparison.overall_score} / 100`}
+${source}
 
 ${markdownText(comparison.summary)}
 
@@ -105,7 +115,7 @@ ${bullets(comparison.limitations)}
 
 /** The whole report as Markdown; backs both 复制完整分析 and 导出 Markdown. */
 export function reportToMarkdown(report: FigureReport, workspace?: Pick<WorkspaceRecord, 'checkedItems' | 'comparison'>) {
-  const panels = report.panels.map((panel) => `### Panel ${inlineText(panel.id)} · ${inlineText(panel.chart_type)}\n\n${markdownText(panel.purpose)}\n\n- 可见元素：${continued(panel.visible_elements.join('；'))}\n- 视觉编码：${continued(panel.encodings.join('；'))}\n- 输入数据：${continued(panel.input_data.join('；'))}\n- 主要发现：${continued(panel.finding)}\n- 科学解读：${continued(panel.interpretation)}\n- 方法：${continued(panel.methods.join('；'))}\n- 证据：${panel.source_tags.join(' / ')}；证据充分度：${panel.confidence}`).join('\n\n');
+  const panels = report.panels.map((panel) => `### Panel ${inlineText(panel.id)} · ${inlineText(panel.chart_type)}${panel.source_panel_ids?.length && (panel.source_panel_ids.length > 1 || panel.source_panel_ids[0] !== panel.id) ? `\n\n包含原图面板 ${inlineText(panel.source_panel_ids.join('、'))}` : ''}\n\n${markdownText(panel.purpose)}\n\n- 可见元素：${continued(panel.visible_elements.join('；'))}\n- 视觉编码：${continued(panel.encodings.join('；'))}\n- 输入数据：${continued(panel.input_data.join('；'))}\n- 主要发现：${continued(panel.finding)}\n- 科学解读：${continued(panel.interpretation)}\n- 方法：${continued(panel.methods.join('；'))}\n- 证据：${panel.source_tags.join(' / ')}；证据充分度：${panel.confidence}`).join('\n\n');
   const steps = report.reproduction.workflow_steps.map((step, index) => {
     const prefix = `${index + 1}. `;
     const pad = ' '.repeat(prefix.length);
@@ -118,6 +128,9 @@ export function reportToMarkdown(report: FigureReport, workspace?: Pick<Workspac
   const promptBlock = markdownCodeBlock(recommendedPrompt.prompt, 'text');
   const pythonBlock = markdownCodeBlock(report.reproduction.python_code, 'python');
   const rBlock = markdownCodeBlock(report.reproduction.r_code, 'r');
+  const alternativeScripts = (report.review?.script_candidates ?? []).map(({ language, provider, model, code }) =>
+    `\n\n### 独立候选脚本 · ${language === 'python' ? 'Python' : 'R'} · ${provider} / ${inlineText(model)}\n\n请对照原图核对候选脚本的面板、数据字段和绘图参数，再渲染检查。\n\n${markdownCodeBlock(code, language)}`
+  ).join('');
   const codeChecks = (['python', 'r'] as const).flatMap((language) => {
     const code = language === 'python' ? report.reproduction.python_code : report.reproduction.r_code;
     return reviewPanelCode(report.panels, code, language).map((check) =>
@@ -220,7 +233,7 @@ ${pythonBlock}
 
 ## R 框架
 
-${rBlock}
+${rBlock}${alternativeScripts}
 
 ### 逐面板代码检查
 

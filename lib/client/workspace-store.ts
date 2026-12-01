@@ -4,6 +4,7 @@ import type { WorkspaceRecord } from '../types';
 const DATABASE = 'ai4figure-workspace';
 const STORE = 'sessions';
 const ACTIVE_KEY = 'active';
+const VERSION_INDEX = 'by-epoch-and-revision';
 const ENVELOPE_KIND = 'ai4figure-workspace-envelope-v2';
 export const WORKSPACE_BROADCAST_CHANNEL = 'ai4figure-workspace-v2';
 
@@ -34,9 +35,12 @@ export function isWorkspaceReset(previous: WorkspaceVersion | null, current: Wor
 
 function database() {
   return new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open(DATABASE, 1);
+    const request = indexedDB.open(DATABASE, 2);
     request.onupgradeneeded = () => {
-      if (!request.result.objectStoreNames.contains(STORE)) request.result.createObjectStore(STORE);
+      const store = request.result.objectStoreNames.contains(STORE)
+        ? request.transaction!.objectStore(STORE) : request.result.createObjectStore(STORE);
+      // IndexedDB maintains this index in the same transaction as the report.
+      store.createIndex(VERSION_INDEX, ['epoch', 'revision']);
     };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error || new Error('无法打开本地报告存储。'));
@@ -100,6 +104,24 @@ export async function loadWorkspace(): Promise<WorkspaceSnapshot> {
   } finally {
     db.close();
   }
+}
+
+export async function loadWorkspaceIfChanged(known: WorkspaceVersion): Promise<WorkspaceSnapshot | null> {
+  const db = await database();
+  try {
+    const unchanged = await new Promise<boolean>((resolve, reject) => {
+      const tx = db.transaction(STORE, 'readonly');
+      const request = tx.objectStore(STORE).index(VERSION_INDEX).getKey([known.epoch, known.revision]);
+      tx.oncomplete = () => resolve(request.result === ACTIVE_KEY);
+      tx.onabort = () => reject(tx.error || new Error('无法读取本地工作区版本。'));
+    });
+    if (unchanged) return null;
+  } finally {
+    db.close();
+  }
+  // A missing index entry can mean a different revision, a legacy record, or
+  // deletion of the database. Read the authoritative snapshot in every case.
+  return loadWorkspace();
 }
 
 async function commit(record: WorkspaceRecord | null, expected: WorkspaceVersion) {

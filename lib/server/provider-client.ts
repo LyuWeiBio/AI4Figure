@@ -18,7 +18,7 @@ export type ProviderCredential = {
 };
 
 export type ProviderTask<T> = {
-  name: 'figure_report' | 'comparison_report' | 'vision_probe';
+  name: 'figure_report' | 'evidence_review' | 'comparison_report' | 'vision_probe';
   schema: Record<string, unknown>;
   parse(value: unknown): T;
   systemPrompt: string;

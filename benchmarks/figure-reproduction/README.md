@@ -13,7 +13,7 @@
 
 1. 在工作台上传 [reference.png](reference.png)，把下方图注粘贴到 **Figure legend**，选择要评估的模型，再点击 **生成分析报告**。
 2. 进入 **复现步骤**，在 **Python / R 代码框架** 中选择语言并点击 **下载脚本**。将下载的文件作为下方命令的候选脚本。记录模型、提示词版本、语言，以及是否改动过脚本，以便比较不同轮次。
-3. 用下方的隔离命令运行候选脚本。运行器将 [data.csv](data.csv) 和输出 SVG 的路径作为两个位置参数传入，随后对两个面板分别评分。脚本若不能读取数据或导出指定文件，可将此轮记录为运行失败。若手头已有用该 CSV 渲染的候选 SVG，可直接运行检查器。
+3. 用下方的隔离命令运行候选脚本。运行器先传入 [原始数据](data.csv)，再传入 [变更数据](data-variation.csv)。同一份脚本在两个独立容器中各接收输入 CSV 与输出 SVG 两个位置参数。两轮分别检查散点和柱高是否来自当轮数据。脚本若不能读取数据或导出指定文件，可将此轮记录为运行失败。若手头已有用该 CSV 渲染的候选 SVG，可直接运行检查器。
 
 可复制的 Figure legend
 
@@ -37,8 +37,8 @@ python3 benchmarks/figure-reproduction/check.py path/to/candidate.svg
 |---|---|
 | `layout` | 两面板左右排列，面板字母位于正确半幅的上部，画布宽高比介于 1.5 和 2.5 之间 |
 | `axes` | 轴文字及单位与参考一致，横轴名在下方，纵轴名在左侧 |
-| `marks` | 绘图区内数据标记的类别和数量。额外的同时间点竖直连线、柱顶短误差棒等可见线段会使对应面板失败。跨边界线段按落在该面板内的部分评分 |
-| `groups` | 每组的颜色和数量，B 的类别文字与对应柱的位置 |
+| `marks` | 绘图区内数据标记的类别和数量。额外的灰色点或柱、同时间点连线、柱顶短误差棒、平滑趋势线都会使对应面板失败。跨边界线段按落在该面板内的部分评分 |
+| `groups` | 每组的颜色和数量，B 的类别文字与对应柱的位置。十六进制颜色和等价的 RGB 写法按同一组色处理 |
 | `data` | 从刻度和刻度线校准数据单位，然后对照 CSV 检查散点值、柱子的零基线和平均值。时间容差为 0.03 h，响应容差为 0.10 AU |
 
 全部通过时退出码为 0，有面板未通过时为 1，文件不可读或格式无法检查时为 2。检查器在标准错误中说明格式错误。
@@ -55,6 +55,15 @@ Rscript --vanilla render-reference.R data.csv r.svg
 python3 check.py r.svg
 ```
 
+要验证脚本确实读取 CSV，可用同一脚本再渲染 `data-variation.csv`。第二组数据改变了时间和响应，调整了行序，Control、Treated 的均值分别为 17/3、3。已有两次输出时可运行下列命令：
+
+```sh
+cd benchmarks/figure-reproduction
+python3 check.py first.svg --variation second.svg
+```
+
+两轮结果分别在 `datasets.reference` 和 `datasets.variation`。顶层保留 `passed` 和 `panels`，各检查项在两轮都通过时为真。单独验收第二张 SVG 可用 `python3 check.py second.svg --data data-variation.csv`。两种调用使用相同的退出码。
+
 ## 隔离评估生成的代码
 
 在仓库根目录运行以下命令之一。将镜像名替换为本机已安装并信任的 Linux 容器镜像。候选脚本按顺序接收两个位置参数，分别为 CSV 的路径和待写入的 SVG 路径。
@@ -64,7 +73,7 @@ node benchmarks/figure-reproduction/run-isolated.mjs python my-local-python-imag
 node benchmarks/figure-reproduction/run-isolated.mjs r my-local-r-image candidate.R
 ```
 
-运行器使用本地 Docker Unix socket。镜像需要提供 `/bin/sh`、coreutils 的 `timeout` 与 `cat`，以及候选脚本使用的语言和绘图库。运行器复用本地镜像，在容器内生成 SVG，返回与检查器相同的评分 JSON。容器中产生的原始 SVG 不会写回工作目录。
+运行器使用本地 Docker Unix socket。镜像需要提供 `/bin/sh`、coreutils 的 `timeout` 与 `cat`，以及候选脚本使用的语言和绘图库。运行器复用本地镜像，在每轮容器内以相同文件名传入当轮数据，生成 SVG，然后返回两轮的评分 JSON。容器中产生的原始 SVG 不会写回工作目录。
 
 ## 适用范围
 

@@ -1,5 +1,5 @@
 import type { ComparisonReport, FigureReport, ProviderId } from '../types';
-import type { ComparisonModelOutput, FigureModelOutput } from './report-schemas';
+import { comparisonOverallScore, type ComparisonModelOutput, type FigureModelOutput } from './report-schemas';
 
 // Generated keys contain a long unbroken run mixing upper case, lower case and
 // digits. Identifiers a model writes are short words joined by '_' or '-'
@@ -42,6 +42,7 @@ export function normalizeReport(raw: FigureModelOutput, provider: ProviderId, mo
   const secrets = [apiKey];
   const panels = raw.panels.slice(0, 12).map((panel, index) => ({
     id: clean(panel.id, secrets, 24) || String.fromCharCode(65 + index),
+    source_panel_ids: panel.source_panel_ids.map((id) => clean(id, secrets, 24)),
     chart_type: clean(panel.chart_type, secrets, 240) || '待确认',
     purpose: clean(panel.purpose, secrets),
     visible_elements: cleanList(panel.visible_elements, secrets),
@@ -145,10 +146,11 @@ export function normalizeReport(raw: FigureModelOutput, provider: ProviderId, mo
   };
 }
 
-export function normalizeComparison(raw: ComparisonModelOutput, apiKey: string): ComparisonReport {
+export function normalizeComparison(raw: ComparisonModelOutput, apiKey: string, meta: NonNullable<ComparisonReport['meta']>): ComparisonReport {
   const secrets = [apiKey];
   return {
-    overall_score: raw.overall_score,
+    meta: { ...meta, model: clean(meta.model, secrets, 160) },
+    overall_score: comparisonOverallScore(raw.dimensions),
     summary: clean(raw.summary, secrets),
     dimensions: raw.dimensions.slice(0, 12).map((dimension) => ({
       name: clean(dimension.name, secrets, 400),

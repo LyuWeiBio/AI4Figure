@@ -12,15 +12,22 @@ const python = ['python3', 'python'].find((runtime) => spawnSync(runtime, [
   '-c', 'import sys; sys.exit(sys.version_info < (3, 8))',
 ], { timeout: 5_000 }).status === 0);
 
-function grade(svg: string) {
+function grade(svg: string, options: { data?: string; variation?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'figure-benchmark-'));
   try {
     const candidate = join(dir, 'candidate.svg');
     writeFileSync(candidate, svg);
-    const run = spawnSync(python!, [join(benchmark, 'check.py'), candidate], { encoding: 'utf8', timeout: 10_000 });
+    const args = [join(benchmark, 'check.py'), candidate];
+    if (options.data) args.push('--data', join(benchmark, options.data));
+    if (options.variation) {
+      const replay = join(dir, 'variation.svg');
+      writeFileSync(replay, options.variation);
+      args.push('--variation', replay);
+    }
+    const run = spawnSync(python!, args, { encoding: 'utf8', timeout: 10_000 });
     if (run.error) throw run.error;
     if (run.status === 2) return { status: run.status, error: JSON.parse(run.stderr).error, panels: [] };
-    return { status: run.status, error: '', panels: JSON.parse(run.stdout).panels };
+    return { status: run.status, error: '', ...JSON.parse(run.stdout) };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -96,6 +103,55 @@ describe.skipIf(!python)('offline SVG rendering benchmark (requires Python 3.8+)
       <circle cx="261" cy="50" r="5" fill="#cc6677"/><text x="270" y="54">Treated</text>
     </svg>`);
     expect(grade(withLegend).status).toBe(0);
+  });
+
+  it.each([
+    ['A', '<circle cx="180" cy="150" r="4" fill="gray"/>'],
+    ['A', '<circle cx="180" cy="150" r="4" fill="none" stroke="black"/>'],
+    ['B', '<rect x="610" y="180" width="32" height="130" fill="#888"/>'],
+    ['A', '<path d="M100 250c40 -65 90 10 125 -30s70 -80 115 -130" fill="none" stroke="black"/>'],
+    ['B', '<path d="M500 260q30 -50 60 -35t72 -15" fill="none" stroke="gray"/>'],
+    ['A', '<path d="M120 210a60 40 20 0 1 100 -30" fill="none" stroke="gray"/>'],
+    ['B', '<path d="M510 50Q625 160 740 50" fill="none" stroke="gray"/>'],
+    ['A', '<path d="M180 150q2 3 4 0" fill="none" stroke="gray"/>'],
+    ['A', '<path d="M180 150a2 2 0 0 1 4 0" fill="none" stroke="gray"/>'],
+  ])('scores extra visible data geometry only in %s (%s)', (panel, mark) => {
+    const result = grade(reference.replace('</svg>', mark + '</svg>'));
+    expect(result.status).toBe(1);
+    for (const item of result.panels) {
+      expect(item.checks).toEqual({ layout: true, axes: true, marks: item.id !== panel, groups: true, data: true });
+    }
+  });
+
+  it('treats equivalent RGB fills identically and ignores transparent marks and panel backgrounds', () => {
+    const svg = reference.replaceAll('#4477aa', 'rgb(68, 119, 170)').replaceAll('#cc6677', 'rgb(80% 40% 46.6667% / 100%)')
+      .replace('<g fill="rgb(68, 119, 170)">', `<rect x="88" y="70" width="274" height="240" fill="gray"/>
+        <circle cx="160" cy="120" r="4" fill="transparent"/>
+        <circle cx="175" cy="150" r="4" fill="rgba(0,0,0,0)"/>
+        <path d="M510 40Q625 60 740 40" fill="none" stroke="black"/>
+        <g fill="rgb(68, 119, 170)">`);
+    expect(grade(svg).status).toBe(0);
+  });
+
+  it('requires the same script to follow the changed CSV for both panels, regardless of row order', () => {
+    const referenceWithNewPoints = reference
+      .replace('cx="130" cy="262"', 'cx="153.75" cy="94"')
+      .replace('cx="225" cy="214"', 'cx="225" cy="166"')
+      .replace('cx="320" cy="190"', 'cx="296.25" cy="262"')
+      .replace('cx="130" cy="190"', 'cx="153.75" cy="262"')
+      .replace('cx="225" cy="142"', 'cx="225" cy="238"')
+      .replace('cx="320" cy="94"', 'cx="296.25" cy="214"');
+    const variation = referenceWithNewPoints
+      .replace('y="222" width="62" height="88"', 'y="174" width="62" height="136"')
+      .replace('y="142" width="62" height="168"', 'y="238" width="62" height="72"');
+    expect(grade(variation, { data: 'data-variation.csv' }).status).toBe(0);
+    expect(grade(reference, { variation }).status).toBe(0);
+    const staleBars = grade(reference, { variation: referenceWithNewPoints });
+    expect(staleBars.status).toBe(1);
+    expect(staleBars.datasets.reference.passed).toBe(true);
+    expect(staleBars.datasets.variation.passed).toBe(false);
+    expect(staleBars.panels[0].checks).toEqual({ layout: true, axes: true, marks: true, groups: true, data: true });
+    expect(staleBars.panels[1].checks).toEqual({ layout: true, axes: true, marks: true, groups: true, data: false });
   });
 
   it('uses actual tick positions and tests the plotted bar values in data units', () => {
